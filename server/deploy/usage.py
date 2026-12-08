@@ -145,15 +145,25 @@ def main():
     print("\n== Досок на сервере: %d ==" % len(boards))
 
     # 3. Картинки (готовые).
-    images = scan(driver, "SELECT name, board_id, parts, bytes, created FROM images;")
+    # С 0.32.6 одинаковый файл хранится один раз: у копии blob — имя файла, где лежат её части; места копия не занимает.
+    try:
+        images = scan(driver, "SELECT name, board_id, parts, bytes, created, blob FROM images;")
+    except Exception:  # сервер до 0.32.6 — колонки blob ещё нет
+        images = scan(driver, "SELECT name, board_id, parts, bytes, created FROM images;")
     img = {}
     for r in images:
         name = txt(r.name)
         bid = txt(r.board_id)
-        img[name] = {"board": bid, "parts": r.parts, "bytes": r.bytes or 0, "created": r.created or 0}
-    img_total = sum(v["bytes"] for v in img.values())
+        blob = txt(getattr(r, "blob", None) or "")
+        img[name] = {"board": bid, "parts": r.parts, "bytes": r.bytes or 0, "created": r.created or 0,
+                     "blob": blob, "space": 0 if blob else (r.bytes or 0)}
+    img_total = sum(v["space"] for v in img.values())
+    copies = {f: v for f, v in img.items() if v["blob"]}
     print("\n== Хранилище картинок ==")
-    print("  Готовых картинок: %d, вместе %s (сервер не принимает новые сверх 900 МБ)" % (len(img), mb(img_total)))
+    print("  Готовых картинок: %d, занято %s (сервер не принимает новые сверх 900 МБ)" % (len(img), mb(img_total)))
+    if copies:
+        print("  Из них копий одинаковых файлов (места не занимают): %d, без этого было бы %s" % (
+            len(copies), mb(img_total + sum(v["bytes"] for v in copies.values()))))
 
     # 4. Что реально лежит в бакете.
     objs = bucket_objects(os.environ["BUCKET"], os.environ["IAM_TOKEN"])
@@ -170,15 +180,17 @@ def main():
     print("  Недокачанные (части без готовой картинки): %d, %s" % (len(unfinished), mb(sum(unfinished.values()))))
     if other:
         print("  Прочее в бакете: %s" % mb(other))
-    missing = [f for f in img if f not in by_file]
+    missing = [f for f, v in img.items() if not v["blob"] and f not in by_file]
     if missing:
         print("  Картинок в таблице, но без частей в бакете: %d" % len(missing))
+    broken = [f for f, v in copies.items() if v["blob"] not in by_file]
+    print("  Копии, у которых нет исходного файла: %d" % len(broken))
 
     # 5. Кто на что ссылается: живые предметы досок, журнал.
     live = defaultdict(set)          # имя → как используется
     live_board = defaultdict(set)    # имя → номера досок
     hist = set()
-    order = sorted(boards, key=lambda r: -sum(v["bytes"] for v in img.values()
+    order = sorted(boards, key=lambda r: -sum(v["space"] for v in img.values()
                                                  if v["board"] == (txt(r.board_id))))
     label = {}
     obj_bytes = sizes.get("objects", 0)
@@ -221,22 +233,22 @@ def main():
         mine = [v for v in img.values() if v["board"] == bid]
         print("  Доска %d: предметов %d, правок %d, заведена %s, последняя правка %s — загрузила картинок %d, %s" % (
             label[bid], r.n_objects or 0, r.seq or 0, day(r.created), day(r.updated), len(mine),
-            mb(sum(v["bytes"] for v in mine))))
+            mb(sum(v["space"] for v in mine))))
     lost = [v for v in img.values() if v["board"] not in label]
     if lost:
-        print("  Картинки досок, которых уже нет: %d, %s" % (len(lost), mb(sum(v["bytes"] for v in lost))))
+        print("  Картинки досок, которых уже нет: %d, %s" % (len(lost), mb(sum(v["space"] for v in lost))))
 
     if read_objects:
         used = {f: v for f, v in img.items() if f in live}
         only_hist = {f: v for f, v in img.items() if f not in live and f in hist}
         unused = {f: v for f, v in img.items() if f not in live and f not in hist}
         print("\n== Используются ли картинки ==")
-        print("  На досках сейчас: %d, %s" % (len(used), mb(sum(v["bytes"] for v in used.values()))))
+        print("  На досках сейчас: %d, %s" % (len(used), mb(sum(v["space"] for v in used.values()))))
         how = defaultdict(lambda: [0, 0])
         for f, v in used.items():
             k = sorted(live[f])[0]
             how[k][0] += 1
-            how[k][1] += v["bytes"]
+            how[k][1] += v["space"]
         for k, (n, b) in sorted(how.items(), key=lambda x: -x[1][1]):
             print("    %-20s %4d шт., %s" % (k, n, mb(b)))
         shared = [f for f in used if len(live_board[f]) > 1]
@@ -244,12 +256,12 @@ def main():
             print("    из них на нескольких досках сразу: %d" % len(shared))
         if read_history:
             print("  Убраны с досок, но есть в журнале (30 дней, можно вернуть): %d, %s" % (
-                len(only_hist), mb(sum(v["bytes"] for v in only_hist.values()))))
+                len(only_hist), mb(sum(v["space"] for v in only_hist.values()))))
             print("  Не нужны ни одной доске и не в журнале: %d, %s" % (
-                len(unused), mb(sum(v["bytes"] for v in unused.values()))))
+                len(unused), mb(sum(v["space"] for v in unused.values()))))
         else:
             print("  Не на досках (журнал не читал): %d, %s" % (
-                len(only_hist) + len(unused), mb(sum(v["bytes"] for v in list(only_hist.values()) + list(unused.values())))))
+                len(only_hist) + len(unused), mb(sum(v["space"] for v in list(only_hist.values()) + list(unused.values())))))
         refs_missing = [f for f in live if f not in img]
         if refs_missing:
             print("  На досках, но на сервер не загружены: %d" % len(refs_missing))
@@ -259,14 +271,14 @@ def main():
         for f, v in img.items():
             t = tk[kind_of(f)]
             if f in live:
-                t[0] += 1; t[1] += v["bytes"]
+                t[0] += 1; t[1] += v["space"]
             else:
-                t[2] += 1; t[3] += v["bytes"]
+                t[2] += 1; t[3] += v["space"]
         for k, (n1, b1, n2, b2) in sorted(tk.items(), key=lambda x: -(x[1][1] + x[1][3])):
             print("  %-14s на досках %4d шт. %10s · не на досках %4d шт. %10s" % (k, n1, mb(b1), n2, mb(b2)))
 
         print("\n== Самые большие файлы ==")
-        for f, v in sorted(img.items(), key=lambda x: -x[1]["bytes"])[:20]:
+        for f, v in sorted(((f, v) for f, v in img.items() if not v["blob"]), key=lambda x: -x[1]["bytes"])[:20]:
             state = ", ".join(sorted(live[f])) if f in live else ("в журнале" if f in hist else "не нужен")
             print("  %8s  %-12s доска %s  %s" % (mb(v["bytes"]), kind_of(f), label.get(v["board"], "—"), state))
 
@@ -286,10 +298,10 @@ def main():
             prev = s
 
     # 6. Одинаковые по содержимому файлы (под разными именами).
-    print("\n== Одинаковые файлы под разными именами ==")
+    print("\n== Одинаковые файлы под разными именами (кроме уже убранных копий) ==")
     groups = defaultdict(list)
     for f, v in img.items():
-        if f in by_file:
+        if not v["blob"] and f in by_file:
             groups[file_hash(os.environ["BUCKET"], os.environ["IAM_TOKEN"], f, v["parts"])].append(f)
     once = sum(img[fs[0]]["bytes"] for fs in groups.values())
     print("  Файлов %d, разных по содержимому %d" % (sum(len(fs) for fs in groups.values()), len(groups)))
