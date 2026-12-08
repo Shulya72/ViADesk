@@ -67,7 +67,7 @@ jobs:
           echo "IAM_TOKEN=$TOKEN" >> "$GITHUB_ENV"
 
       - name: What takes the space (read only)
-        run: YC_KEY_FILE="$RUNNER_TEMP/key.json" python3 server/deploy/usage.py
+        run: python3 server/deploy/usage.py
 
       - name: Remove key
         if: always()

@@ -7,7 +7,7 @@ img/<имя>/<n>). Каждая картинка проверяется: на н
 База YDB: размер таблиц против предела базы.
 
 Репозиторий публичный: в журнал идут только цифры. Ни названий досок, ни имён файлов, ни ключей.
-Окружение: YDB_ENDPOINT, YDB_DATABASE, YC_KEY_FILE (ключ робота), BUCKET, IAM_TOKEN, DB_LIMIT (байт).
+Окружение: YDB_ENDPOINT, YDB_DATABASE, BUCKET, IAM_TOKEN (токен робота), DB_LIMIT (байт).
 """
 import json
 import os
@@ -19,7 +19,6 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 
 import ydb
-import ydb.iam
 
 MB = 1 << 20
 REF_KINDS = ("image", "table")
@@ -107,7 +106,7 @@ def bucket_objects(bucket, token):
 
 
 def main():
-    creds = ydb.iam.ServiceAccountCredentials.from_file(os.environ["YC_KEY_FILE"])
+    creds = ydb.AccessTokenCredentials(os.environ["IAM_TOKEN"])
     driver = ydb.Driver(endpoint=os.environ["YDB_ENDPOINT"], database=os.environ["YDB_DATABASE"], credentials=creds)
     driver.wait(timeout=30, fail_fast=True)
 
