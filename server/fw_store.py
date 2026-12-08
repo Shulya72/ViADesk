@@ -5,7 +5,9 @@ boards   — доска: ключ, название, код-приглашени
 invites  — код-приглашение → доска;
 objects  — предметы досок (доска, id) → rev, вид, данные, удалён ли, seq; индекс по (доска, seq)
            для «что нового после seq»;
-images   — готовые картинки: имя → доска, число частей, размер;
+images   — готовые картинки: имя → доска, число частей, размер, SHA-256 содержимого (sha), где лежат части (blob).
+           Одинаковый файл под другим именем (0.32.6: один PDF-альбом под многими таблицами) хранится один раз:
+           у копии blob = имя картинки, чьи части в хранилище; пустой blob — части лежат под своим именем.
 templates — шаблоны таблиц команды (0.32.2): номер → rev, данные, удалён ли; общий список для всех (отдельно от досок).
 history  — журнал (0.28.3, Владимир: «журнал на сервере делай»): каждая версия предмета, которую заменила более поздняя
            правка или удаление, — с тем, кто и когда её заменил. Хранится 30 дней (TTL YDB), потом удаляется сама.
@@ -141,9 +143,14 @@ LIMIT $n;
 """
 Q_IMAGES = """
 DECLARE $names AS List<Utf8>;
-SELECT name, parts, bytes FROM images WHERE name IN $names;
+SELECT name, parts, bytes, blob FROM images WHERE name IN $names;
 """
-Q_IMAGES_TOTAL = "SELECT SUM(bytes) AS total FROM images;"
+# Место считается по файлам в хранилище: копия (blob не пуст) места не занимает.
+Q_IMAGES_TOTAL = 'SELECT SUM(bytes) AS total FROM images WHERE blob IS NULL OR blob = "";'
+Q_IMAGE_SHA = """
+DECLARE $sha AS Utf8;
+SELECT name, parts, bytes, blob FROM images WHERE sha = $sha LIMIT 1;
+"""
 Q_TEMPLATES = "SELECT id, rev, body, deleted, author, updated FROM templates;"
 Q_TEMPLATE = """
 DECLARE $id AS Utf8;
@@ -158,12 +165,21 @@ VALUES ($id, $rev, $body, $deleted, $device, $author, $now);
 """
 Q_IMAGE_PUT = """
 DECLARE $name AS Utf8; DECLARE $b AS Utf8; DECLARE $parts AS Uint32; DECLARE $bytes AS Uint64;
-DECLARE $now AS Uint64;
-UPSERT INTO images (name, board_id, parts, bytes, created) VALUES ($name, $b, $parts, $bytes, $now);
+DECLARE $now AS Uint64; DECLARE $sha AS Utf8; DECLARE $blob AS Utf8;
+UPSERT INTO images (name, board_id, parts, bytes, created, sha, blob) VALUES ($name, $b, $parts, $bytes, $now, $sha, $blob);
 """
 Q_BOARD_IMAGES = """
 DECLARE $b AS Utf8;
-SELECT name, parts FROM images WHERE board_id = $b;
+SELECT name, parts, blob FROM images WHERE board_id = $b;
+"""
+# Копии чужих досок, которые ссылаются на файлы удаляемой доски (тогда файл остаётся — за их доской).
+Q_IMAGE_COPIES = """
+DECLARE $b AS Utf8; DECLARE $names AS List<Utf8>;
+SELECT name, board_id, blob FROM images WHERE blob IN $names AND board_id != $b;
+"""
+Q_IMAGE_REOWN = """
+DECLARE $rows AS List<Struct<name: Utf8, board_id: Utf8>>;
+UPDATE images ON SELECT * FROM AS_TABLE($rows);
 """
 Q_DELETE = """
 DECLARE $b AS Utf8; DECLARE $invite AS Utf8;
@@ -242,6 +258,13 @@ class YdbStore:
                 if col not in names:
                     print("add column boards.%s" % col)
                     session.execute_scheme("ALTER TABLE boards ADD COLUMN %s Utf8;" % col)
+            # 0.32.6: одинаковые файлы — один раз (sha содержимого, blob — где лежат части).
+            d = session.describe_table("%s/images" % self.database)
+            names = [c.name for c in d.columns]
+            for col in ("sha", "blob"):
+                if col not in names:
+                    print("add column images.%s" % col)
+                    session.execute_scheme("ALTER TABLE images ADD COLUMN %s Utf8;" % col)
         self._run(fn)
 
         def hist(session):
@@ -318,7 +341,8 @@ class YdbStore:
             return False
 
     def delete_board(self, board_id: str, key: str):
-        """Удалить доску; вернуть её картинки [(имя, частей)] — их части удалит вызывающий."""
+        """Удалить доску; вернуть файлы хранилища [(имя, частей)], которые больше никому не нужны, — их части
+        удалит вызывающий. Файл, на который ссылаются копии с других досок, остаётся (переходит к их доске)."""
         def fn(session):
             tx = session.transaction(ydb.SerializableReadWrite())
             rows = tx.execute(session.prepare(Q_BOARD), {"$b": board_id})[0].rows
@@ -330,10 +354,19 @@ class YdbStore:
                 tx.rollback()
                 raise forbidden()
             imgs = tx.execute(session.prepare(Q_BOARD_IMAGES), {"$b": board_id})[0].rows
+            own = [r for r in imgs if not r.blob]
+            keep = {}
+            names = [r.name for r in own]
+            for i in range(0, len(names), 500):
+                for c in tx.execute(session.prepare(Q_IMAGE_COPIES), {"$b": board_id, "$names": names[i:i + 500]})[0].rows:
+                    keep.setdefault(c.blob, c.board_id)
+            if keep:
+                tx.execute(session.prepare(Q_IMAGE_REOWN),
+                           {"$rows": [{"name": n, "board_id": bid} for n, bid in keep.items()]})
             if self.history_ok:
                 tx.execute(session.prepare(Q_HISTORY_DELETE), {"$b": board_id})
             tx.execute(session.prepare(Q_DELETE), {"$b": board_id, "$invite": b["invite"]}, commit_tx=True)
-            return [(r.name, r.parts) for r in imgs]
+            return [(r.name, r.parts) for r in own if r.name not in keep]
         return self._run(fn)
 
     # ------------------------------------------------------------ правки
@@ -470,20 +503,29 @@ class YdbStore:
     # ------------------------------------------------------------ картинки
 
     def images(self, names):
-        """Готовые картинки из списка: имя → {parts, size}."""
+        """Готовые картинки из списка: имя → {parts, size, key — имя, под которым лежат части}."""
         out = {}
         for i in range(0, len(names), 500):
             for r in self._read(Q_IMAGES, {"$names": list(names[i:i + 500])})[0].rows:
-                out[r.name] = {"parts": r.parts, "size": r.bytes}
+                out[r.name] = {"parts": r.parts, "size": r.bytes, "key": r.blob or r.name}
         return out
+
+    def image_by_sha(self, sha):
+        """Готовый файл с таким содержимым: {parts, size, key} или None."""
+        rows = self._read(Q_IMAGE_SHA, {"$sha": sha})[0].rows
+        if not rows:
+            return None
+        r = rows[0]
+        return {"parts": r.parts, "size": r.bytes, "key": r.blob or r.name}
 
     def images_total(self) -> int:
         rows = self._read(Q_IMAGES_TOTAL, {})[0].rows
         return (rows[0].total or 0) if rows else 0
 
-    def put_image(self, name, board_id, parts, size, now):
+    def put_image(self, name, board_id, parts, size, now, sha="", blob=""):
         def fn(session):
             q = session.prepare(Q_IMAGE_PUT)
             session.transaction(ydb.SerializableReadWrite()).execute(q, {
-                "$name": name, "$b": board_id, "$parts": parts, "$bytes": size, "$now": now}, commit_tx=True)
+                "$name": name, "$b": board_id, "$parts": parts, "$bytes": size, "$now": now,
+                "$sha": sha, "$blob": blob}, commit_tx=True)
         self._run(fn)

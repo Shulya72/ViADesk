@@ -966,12 +966,32 @@ class BoardStore(context: Context) {
     }
 
     fun delete(id: String) {
-        load(id)?.let { b -> for (f in b.imageFiles()) BoardImages.deleteFiles(imageDir, f) }
+        load(id)?.let { b ->
+            val files = b.imageFiles()
+            // PDF листов с именем по содержимому (0.32.6) бывают общими у нескольких досок — такие не трогаем.
+            val shared = usedByOthers(id, files.filter { it.startsWith(SHARED_PREFIX) })
+            for (f in files) if (f !in shared) BoardImages.deleteFiles(imageDir, f)
+        }
         File(dir, "$id.json").delete()
         File(dir, "$id.meta").delete()
     }
 
+    /** Какие из файлов упоминаются в других досках (поиск по тексту файлов досок). */
+    private fun usedByOthers(id: String, names: List<String>): Set<String> {
+        if (names.isEmpty()) return emptySet()
+        val left = names.toMutableSet()
+        val used = HashSet<String>()
+        for (f in dir.listFiles { _, n -> n.endsWith(".json") && n != "$id.json" }.orEmpty()) {
+            val text = runCatching { f.readText() }.getOrNull() ?: continue
+            for (n in left.toList()) if (text.contains(n)) { used += n; left -= n }
+            if (left.isEmpty()) break
+        }
+        return used
+    }
+
     companion object {
+        /** Файлы с именем по содержимому (PDF листов плана, 0.32.6) — могут быть у нескольких досок сразу. */
+        const val SHARED_PREFIX = "pdf-"
         private val lock = Any()
         private val written = HashMap<String, Long>()
         private val imports = HashMap<String, Int>()

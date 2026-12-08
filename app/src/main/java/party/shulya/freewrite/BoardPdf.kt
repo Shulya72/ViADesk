@@ -84,6 +84,21 @@ object BoardPdf {
     fun incomingDir(context: Context) = File(context.cacheDir, "incoming").apply { mkdirs() }
 
     /**
+     * PDF листа плана — в папку картинок под именем по содержимому (0.32.6, Владимир: «в хранилище картинок нет места»):
+     * один альбом чертежей под многими таблицами — один файл, а не копия под каждой (на сервере было 13 копий по 25 МБ).
+     * Вернуть имя и создан ли файл сейчас (уже был — удалять нельзя, он нужен другим листам).
+     */
+    fun keepCopy(src: File, dir: File): Pair<String, Boolean> {
+        val name = "pdf-" + BoardImages.sha256(src).take(40) + ".pdf"
+        val out = File(dir.apply { mkdirs() }, name)
+        if (out.isFile && out.length() == src.length()) return name to false
+        val tmp = File(dir, "$name.tmp")
+        src.copyTo(tmp, overwrite = true)
+        if (!tmp.renameTo(out)) { out.delete(); if (!tmp.renameTo(out)) { tmp.delete(); throw java.io.IOException("PDF не сохранился") } }
+        return name to true
+    }
+
+    /**
      * Скопировать файл к себе. PdfRenderer нужен файл с перемоткой, а мессенджеры и облака часто
      * отдают поток. Старые копии (больше суток) удаляются.
      */
@@ -191,8 +206,9 @@ class PdfInsert(
     /** Готовые листы (имя файла, ширина, высота), сколько просили и сохранённый PDF (для плана таблицы). */
     private val onReady: (List<Triple<String, Int, Int>>, Int, Kept?) -> Unit,
 ) {
-    /** PDF, сохранённый вместе с листами плана (0.26): файл в папке картинок и номера листов по порядку готовых. */
-    class Kept(val file: String, val pages: List<Int>)
+    /** PDF, сохранённый вместе с листами плана (0.26): файл в папке картинок и номера листов по порядку готовых;
+     *  fresh — файл появился сейчас (такой же PDF уже был у других листов — false, удалять его нельзя). */
+    class Kept(val file: String, val pages: List<Int>, val fresh: Boolean = true)
 
     /** Листы — под таблицу (0.26): сохранить сам PDF рядом, чтобы искать элементы по его линиям. */
     var keepPdf = false
@@ -399,10 +415,8 @@ class PdfInsert(
             pages.close()
             var kept: Kept? = null
             if (keepPdf && out.isNotEmpty()) runCatching {
-                val dir = java.io.File(ctx.filesDir, "note_images").apply { mkdirs() }
-                val name = java.util.UUID.randomUUID().toString() + ".pdf"
-                file.copyTo(java.io.File(dir, name))
-                kept = Kept(name, outPages.toList())
+                val (name, fresh) = BoardPdf.keepCopy(file, java.io.File(ctx.filesDir, "note_images"))
+                kept = Kept(name, outPages.toList(), fresh)
             }
             keepPdf = false
             file.delete()

@@ -25,6 +25,11 @@ class FakeServer : SyncTransport {
     val invites = HashMap<String, String>()
     val images = HashMap<String, Pair<Int, Long>>()
     val parts = HashMap<String, ByteArray>()
+    /** Отпечатки файлов (0.32.6): имя → sha; копий без загрузки — сколько раз. */
+    val shas = HashMap<String, String>()
+    var sameHits = 0
+    /** Частей картинок, загруженных на самом деле. */
+    var partsUploaded = 0
     var calls = 0
     var offline = false
     /** Шаблоны таблиц команды (0.32.2): номер → (rev, данные, удалён, автор). */
@@ -134,10 +139,23 @@ class FakeServer : SyncTransport {
                 val part = r.getInt("part")
                 val n = r.getInt("parts")
                 if (part == 0 && images.containsKey(name)) return JSONObject().put("ok", true).put("exists", true)
+                val sha = r.optString("sha")
+                if (part == 0 && sha.isNotEmpty()) {
+                    val same = shas.entries.firstOrNull { it.value == sha && images[it.key]?.second == r.getLong("size") }?.key
+                    if (same != null) {
+                        // Как сервер 0.32.6: копия под новым именем, без загрузки.
+                        images[name] = images[same]!!
+                        for (i in 0 until images[same]!!.first) parts["$name/$i"] = parts["$same/$i"]!!
+                        shas[name] = sha
+                        sameHits++
+                        return JSONObject().put("ok", true).put("exists", true).put("same", true)
+                    }
+                }
                 val raw = Base64.decode(r.getString("data"), Base64.NO_WRAP)
                 require(raw.size <= Remote.CHUNK) { "часть больше 1 МБ" }
                 parts["$name/$part"] = raw
-                if (part == n - 1) images[name] = n to r.getLong("size")
+                partsUploaded++
+                if (part == n - 1) { images[name] = n to r.getLong("size"); if (sha.isNotEmpty()) shas[name] = sha }
                 JSONObject().put("ok", true).also { b.hashCode() }
             }
             "img_get" -> {

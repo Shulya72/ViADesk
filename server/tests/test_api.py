@@ -111,18 +111,31 @@ class MemoryStore:
         return [dict(h) for h in rows[:limit]]
 
     def images(self, names):
-        return {n: self.imgs[n] for n in names if n in self.imgs}
+        return {n: dict(self.imgs[n], key=self.imgs[n]["blob"] or n) for n in names if n in self.imgs}
+
+    def image_by_sha(self, sha):
+        for n, i in self.imgs.items():
+            if sha and i["sha"] == sha:
+                return {"parts": i["parts"], "size": i["size"], "key": i["blob"] or n}
+        return None
 
     def images_total(self):
-        return sum(i["size"] for i in self.imgs.values())
+        return sum(i["size"] for i in self.imgs.values() if not i["blob"])
 
-    def put_image(self, name, board_id, parts, size, now):
-        self.imgs[name] = {"parts": parts, "size": size, "board": board_id}
+    def put_image(self, name, board_id, parts, size, now, sha="", blob=""):
+        self.imgs[name] = {"parts": parts, "size": size, "board": board_id, "sha": sha, "blob": blob}
 
     def delete_board(self, board_id, key):
         b = self._auth(board_id, key)
-        gone = [(n, i["parts"]) for n, i in self.imgs.items() if i["board"] == board_id]
-        for n, _ in gone:
+        own = [n for n, i in self.imgs.items() if i["board"] == board_id and not i["blob"]]
+        keep = {}
+        for n, i in self.imgs.items():
+            if i["blob"] in own and i["board"] != board_id:
+                keep.setdefault(i["blob"], i["board"])
+        gone = [(n, self.imgs[n]["parts"]) for n in own if n not in keep]
+        for n, bid in keep.items():
+            self.imgs[n]["board"] = bid
+        for n in [n for n, i in self.imgs.items() if i["board"] == board_id]:
             del self.imgs[n]
         for k in [k for k in self.objects if k[0] == board_id]:
             del self.objects[k]
@@ -432,6 +445,87 @@ class ApiTest(unittest.TestCase):
             self.assertIn("нет места", body["message"])
         finally:
             main.MAX_IMAGE_BYTES = old
+
+    def _put_file(self, board, key, name, data, sha=None):
+        n = max(1, -(-len(data) // main.CHUNK))
+        last = None
+        for i in range(n):
+            kw = dict(board=board, key=key, file=name, part=i, parts=n, size=len(data),
+                      data=base64.b64encode(data[i * main.CHUNK:(i + 1) * main.CHUNK]).decode())
+            if sha:
+                kw["sha"] = sha
+            last = self.ok("img_put", **kw)
+            if last.get("exists"):
+                break
+        return last
+
+    def _get_file(self, board, key, name):
+        got, i, parts = b"", 0, 1
+        while i < parts:
+            g = self.ok("img_get", board=board, key=key, file=name, part=i)
+            parts = g["parts"]
+            got += base64.b64decode(g["data"])
+            i += 1
+        return got
+
+    def test_same_file_under_other_name_is_stored_once(self):
+        """0.32.6: один PDF-альбом под многими таблицами — на сервере один раз (Владимир: «в хранилище нет места»)."""
+        import hashlib
+        key = self.create()["key"]
+        data = os.urandom(main.CHUNK * 2 + 500)
+        sha = hashlib.sha256(data).hexdigest()
+        self._put_file(BOARD, key, "pdf-a.pdf", data, sha)
+        stored = dict(main._blob.data)
+        total = main._store.images_total()
+        r = self._put_file(BOARD, key, "pdf-b.pdf", data, sha)
+        self.assertTrue(r.get("exists") and r.get("same"), r)
+        self.assertEqual(stored, main._blob.data)               # ничего не загружено
+        self.assertEqual(total, main._store.images_total())     # и места не прибавилось
+        self.assertEqual(["pdf-a.pdf", "pdf-b.pdf"],
+                         self.ok("img_has", board=BOARD, key=key, files=["pdf-a.pdf", "pdf-b.pdf"])["have"])
+        self.assertEqual(data, self._get_file(BOARD, key, "pdf-b.pdf"))
+        # Квота не мешает копии: место не нужно.
+        old = main.MAX_IMAGE_BYTES
+        main.MAX_IMAGE_BYTES = total
+        try:
+            self.assertTrue(self._put_file(BOARD, key, "pdf-c.pdf", data, sha).get("same"))
+            status, _ = self.call("img_put", board=BOARD, key=key, file="other.pdf", part=0, parts=1, size=10,
+                                  sha="0" * 64, data=base64.b64encode(b"0123456789").decode())
+            self.assertEqual(507, status)
+        finally:
+            main.MAX_IMAGE_BYTES = old
+        # Тот же sha, но другой размер — не копия (загружается как обычно).
+        r = self._put_file(BOARD, key, "odd.pdf", b"abc", sha)
+        self.assertFalse(r.get("same"))
+        # Без sha (старые версии приложения) — как раньше.
+        r = self._put_file(BOARD, key, "old.pdf", data)
+        self.assertFalse(r.get("same"))
+        status, _ = self.call("img_put", board=BOARD, key=key, file="x.pdf", part=0, parts=1, size=3, sha="НЕ-ХЕШ",
+                              data=base64.b64encode(b"abc").decode())
+        self.assertEqual(400, status)
+
+    def test_deleting_board_keeps_files_other_boards_use(self):
+        import hashlib
+        key1 = self.create()["key"]
+        other = "0a1b2c3d-1111-2222-3333-444455556666"
+        key2 = self.ok("create", board=other, title="Вторая", device="vlad01")["key"]
+        data = os.urandom(3000)
+        sha = hashlib.sha256(data).hexdigest()
+        self._put_file(BOARD, key1, "a.pdf", data, sha)
+        self._put_file(BOARD, key1, "solo.jpg", b"only mine")
+        self.assertTrue(self._put_file(other, key2, "b.pdf", data, sha).get("same"))
+        total = main._store.images_total()
+        # Удалили первую доску — её файл нужен второй: остаётся, «solo» уходит.
+        r = self.ok("delete", board=BOARD, key=key1)
+        self.assertEqual(1, r["images"])
+        self.assertIn("img/a.pdf/0", main._blob.data)
+        self.assertNotIn("img/solo.jpg/0", main._blob.data)
+        self.assertEqual(data, self._get_file(other, key2, "b.pdf"))
+        self.assertEqual(total - len(b"only mine"), main._store.images_total())
+        # Удалили и вторую — теперь файл никому не нужен.
+        self.ok("delete", board=other, key=key2)
+        self.assertEqual({}, main._blob.data)
+        self.assertEqual(0, main._store.images_total())
 
     def test_delete_board_removes_images(self):
         key = self.create()["key"]

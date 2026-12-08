@@ -153,7 +153,11 @@ class PlanUi(private val a: BoardActivity) {
 
     /** Картинки или отрисованные листы PDF для таблицы [target]: по одному — обрезка, потом лист. */
     fun onSheets(blocks: List<Triple<String, Int, Int>>, kept: PdfInsert.Kept? = null) {
-        val t = target?.takeIf { tt -> b.tables.any { it === tt } } ?: run { target = null; kept?.let { File(imageDir, it.file).delete() }; return }
+        val t = target?.takeIf { tt -> b.tables.any { it === tt } } ?: run {
+            target = null
+            kept?.takeIf { it.fresh }?.let { File(imageDir, it.file).delete() }
+            return
+        }
         target = null
         if (blocks.isEmpty()) { a.hint("Не удалось открыть картинку"); return }
         val queue = ArrayDeque(blocks.withIndex().toList())
@@ -997,21 +1001,26 @@ class PlanUi(private val a: BoardActivity) {
         a.hint("Читаю PDF…", 2000)
         exec.execute {
             val r = runCatching {
-                val name = java.util.UUID.randomUUID().toString() + ".pdf"
-                val f = File(imageDir.apply { mkdirs() }, name)
-                (a.contentResolver.openInputStream(uri) ?: throw IllegalArgumentException("файл не открылся")).use { input -> f.outputStream().use { input.copyTo(it) } }
-                val n = PdfVector.pageCount(f.readBytes())
-                if (n <= 0) { f.delete(); throw IllegalArgumentException("это не PDF") }
-                name to n
+                // Сначала во временный файл, потом в папку картинок под именем по содержимому (0.32.6).
+                val f = File(BoardPdf.incomingDir(a), java.util.UUID.randomUUID().toString() + ".pdf")
+                try {
+                    (a.contentResolver.openInputStream(uri) ?: throw IllegalArgumentException("файл не открылся")).use { input -> f.outputStream().use { input.copyTo(it) } }
+                    val n = PdfVector.pageCount(f.readBytes())
+                    if (n <= 0) throw IllegalArgumentException("это не PDF")
+                    val (name, fresh) = BoardPdf.keepCopy(f, imageDir)
+                    Triple(name, n, fresh)
+                } finally {
+                    f.delete()
+                }
             }
             main.post {
                 r.onFailure { a.hint("Не удалось открыть PDF: ${it.message ?: it.javaClass.simpleName}", 3000) }
-                r.onSuccess { (name, n) -> attachPdf(tid, sid, name, n) }
+                r.onSuccess { (name, n, fresh) -> attachPdf(tid, sid, name, n, fresh) }
             }
         }
     }
 
-    private fun attachPdf(tid: String, sid: String, name: String, pages: Int) {
+    private fun attachPdf(tid: String, sid: String, name: String, pages: Int, fresh: Boolean) {
         fun done(page: Int) {
             val t = b.tables.firstOrNull { it.id == tid } ?: return
             val sh = t.sheets.firstOrNull { it.id == sid } ?: return
@@ -1023,7 +1032,7 @@ class PlanUi(private val a: BoardActivity) {
         if (pages <= 1) { done(0); return }
         AlertDialog.Builder(a).setTitle("Какой лист PDF?")
             .setItems(Array(pages) { "Лист ${it + 1}" }) { _, i -> done(i) }
-            .setNegativeButton("Отмена") { _, _ -> File(imageDir, name).delete() }.show()
+            .setNegativeButton("Отмена") { _, _ -> if (fresh) File(imageDir, name).delete() }.show()
     }
 
     /** Разметка элементов вручную: ножницы, убрать, волшебная, прямоугольник, точки, кисть. */

@@ -184,6 +184,20 @@ class BoardImages(context: Context, private val onReady: () -> Unit) {
 
         fun levelFile(dir: File, file: String, level: Int) = File(dir, file.substringBeforeLast('.') + "@" + level + ".jpg")
 
+        /** SHA-256 содержимого файла (0.32.6): сервер хранит одинаковые файлы один раз, PDF листов — имя по содержимому. */
+        fun sha256(f: File): String {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            f.inputStream().use { input ->
+                val buf = ByteArray(1 shl 16)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
+
         /** Удалить картинку и её уменьшенные копии. */
         fun deleteFiles(dir: File, file: String) {
             File(dir, file).delete()
