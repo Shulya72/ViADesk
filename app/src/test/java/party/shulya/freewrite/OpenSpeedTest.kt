@@ -150,6 +150,8 @@ class OpenSpeedTest {
 
         // Как на планшете: большая доска — экран сразу («Открываю доску…»), доска читается в фоне и потом появляется.
         BoardActivity.asyncOpen = true
+        val gate = java.util.concurrent.CountDownLatch(1)
+        BoardActivity.openGate = gate // чтение ждёт, пока не посмотрим на экран «Открываю доску…»
         try {
             t = System.nanoTime()
             val ctl = Robolectric.buildActivity(BoardActivity::class.java, Intent(ctx, BoardActivity::class.java).putExtra(BoardActivity.EXTRA_ID, b0.id)).setup()
@@ -157,6 +159,7 @@ class OpenSpeedTest {
             val a2 = ctl.get()
             org.junit.Assert.assertFalse("пока читается — экран «Открываю доску…»", a2.isOpened)
             org.junit.Assert.assertNotNull(a2.window.decorView.findViewWithTag<android.view.View>("board_opening"))
+            gate.countDown()
             val deadline = System.currentTimeMillis() + 20_000
             while (!a2.isOpened && System.currentTimeMillis() < deadline) { Thread.sleep(10); idle() }
             val ready = ms(t)
@@ -166,6 +169,8 @@ class OpenSpeedTest {
             println("BENCH open-async screen-shown ms=${"%.0f".format(shown)} board-ready ms=${"%.0f".format(ready)}")
             ctl.pause().stop().destroy()
         } finally {
+            gate.countDown()
+            BoardActivity.openGate = null
             BoardActivity.asyncOpen = false
         }
     }
