@@ -4,6 +4,7 @@
 В журнал — только «OK …» и короткие ошибки, без адреса и ключей.
 """
 import base64
+import hashlib
 import json
 import os
 import sys
@@ -122,13 +123,46 @@ try:
 
     data = os.urandom((1 << 20) + 5000)
     parts = [data[:1 << 20], data[1 << 20:]]
-    for i, part in enumerate(parts):
-        ok("img_put", board=board, key=key, file="smoke-%s.jpg" % board[:8], part=i, parts=2, size=len(data),
-           data=base64.b64encode(part).decode())
     name = "smoke-%s.jpg" % board[:8]
-    check(ok("img_has", board=board, key=key, files=[name])["have"] == [name], "картинка 1 МБ+ выгружена двумя частями")
-    back = b"".join(base64.b64decode(ok("img_get", board=board, key=key, file=name, part=i)["data"]) for i in range(2))
-    check(back == data, "картинка скачана обратно без изменений")
+    status, body = call("img_put", board=board, key=key, file=name, part=0, parts=2, size=len(data),
+                        data=base64.b64encode(parts[0]).decode())
+    if status == 507:
+        # Хранилище заполнено — это не поломка сервера; проверка двух частей пропускается.
+        print("ВНИМАНИЕ: хранилище картинок заполнено — проверка картинки 1 МБ+ пропущена")
+    else:
+        check(status == 200, "первая часть картинки принята (%s)" % status)
+        ok("img_put", board=board, key=key, file=name, part=1, parts=2, size=len(data),
+           data=base64.b64encode(parts[1]).decode())
+        check(ok("img_has", board=board, key=key, files=[name])["have"] == [name], "картинка 1 МБ+ выгружена двумя частями")
+        back = b"".join(base64.b64decode(ok("img_get", board=board, key=key, file=name, part=i)["data"]) for i in range(2))
+        check(back == data, "картинка скачана обратно без изменений")
+
+    # 0.32.6: тот же файл под другим именем (и на другой доске) хранится один раз.
+    small = os.urandom(3000)
+    sha = hashlib.sha256(small).hexdigest()
+    one = "smoke-%s-a.pdf" % board[:8]
+    ok("img_put", board=board, key=key, file=one, part=0, parts=1, size=len(small), sha=sha,
+       data=base64.b64encode(small).decode())
+    r = ok("img_put", board=board, key=key, file="smoke-%s-b.pdf" % board[:8], part=0, parts=1, size=len(small), sha=sha,
+           data=base64.b64encode(small).decode())
+    check(r.get("same") is True, "тот же файл под другим именем — без загрузки")
+    board2 = str(uuid.uuid4())
+    key2 = ok("create", board=board2, title="Проверка сервера 2", device="smoke1")["key"]
+    try:
+        r = ok("img_put", board=board2, key=key2, file="smoke-%s-c.pdf" % board2[:8], part=0, parts=1, size=len(small),
+               sha=sha, data=base64.b64encode(small).decode())
+        check(r.get("same") is True, "тот же файл на другой доске — без загрузки")
+        r = ok("delete", board=board, key=key)
+        board = None
+        got = base64.b64decode(ok("img_get", board=board2, key=key2, file="smoke-%s-c.pdf" % board2[:8], part=0)["data"])
+        check(got == small, "файл, нужный другой доске, после удаления первой доски остался")
+    finally:
+        ok("delete", board=board2, key=key2)
+    print("OK одинаковые файлы хранятся один раз")
+    board = str(uuid.uuid4())
+    c = ok("create", board=board, title="Проверка сервера", device="smoke1")
+    key = c["key"]
+    ok("push", board=board, key=key, device="smoke1", changes=[t1])
 
     # Сайт для руководства (FW-003): страница в браузере и код «только смотреть».
     with urllib.request.urlopen(urllib.request.Request(URL + "?v=TEST-CODE", method="GET"), timeout=60) as r:
@@ -160,7 +194,8 @@ try:
     late = ok("tpl_put", id=tid, rev=rev(now - 1000), body=body, device="smoke1")
     check(not late["ok"] and late["current"]["deleted"], "старая правка шаблона не принимается")
 finally:
-    r = ok("delete", board=board, key=key)
-    print("OK временная доска удалена (картинок: %s)" % r.get("images"))
+    if board:
+        r = ok("delete", board=board, key=key)
+        print("OK временная доска удалена (картинок: %s)" % r.get("images"))
 
 print("Сервер работает")

@@ -11,7 +11,8 @@
 Доступ: доску создаёт приложение (create) и получает ключ доски и код-приглашение. Коллега вводит
 код (join) и получает тот же ключ. Все остальные запросы — с номером доски и ключом.
 
-Картинки — частями по 1 МБ в Object Storage (img_put / img_get), список готовых — img_has.
+Картинки — частями по 1 МБ в Object Storage (img_put / img_get), список готовых — img_has. Приложение (0.32.6) присылает
+SHA-256 файла (sha): такой файл уже есть под другим именем — новое имя записывается копией, без загрузки и без места.
 
 Журнал (0.28.3): каждая версия предмета, которую заменила более поздняя правка или удаление, хранится 30 дней
 (history) — «Журнал изменений» в приложении показывает, кто что поменял или удалил, и возвращает прежнюю версию.
@@ -58,6 +59,7 @@ FILE_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}$")
 # дальше — другие) проходят без обновления сервера; сервер их не разбирает, только хранит.
 KIND_RE = re.compile(r"^[a-z]{0,16}$")
 TPL_ID_RE = re.compile(r"^u:[A-Za-z0-9_-]{1,40}$")
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_TEMPLATES = int(os.environ.get("MAX_TEMPLATES", "500"))  # шаблонов вместе с удалёнными
 MAX_TPL_BODY = 64 * 1024                                      # данные одного шаблона
 INVITE_ABC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -395,6 +397,7 @@ def op_img_put(req, ctx):
     parts = _int(req, "parts", 1, MAX_PARTS)
     part = _int(req, "part", 0, parts - 1)
     size = _int(req, "size", 1, MAX_IMAGE_SIZE)
+    sha = _str(req, "sha", SHA_RE, required=False, limit=64)
     try:
         raw = base64.b64decode(_str(req, "data", limit=CHUNK * 2), validate=True)
     except ValueError:
@@ -406,11 +409,17 @@ def op_img_put(req, ctx):
     if part == 0:
         if name in st.images([name]):
             return {"ok": True, "exists": True}
+        if sha:
+            same = st.image_by_sha(sha)
+            if same is not None and same["size"] == size:
+                # Тот же файл под другим именем — копия без загрузки и без места.
+                st.put_image(name, b, same["parts"], size, now_ms(), sha=sha, blob=same["key"])
+                return {"ok": True, "exists": True, "same": True}
         if st.images_total() + size > MAX_IMAGE_BYTES:
             raise ApiError(507, "full", "В хранилище картинок нет места")
     blob().put("img/%s/%d" % (name, part), raw, _token(ctx))
     if part == parts - 1:
-        st.put_image(name, b, parts, size, now_ms())
+        st.put_image(name, b, parts, size, now_ms(), sha=sha)
     return {"ok": True}
 
 
@@ -424,12 +433,12 @@ def op_img_get(req, ctx):
     if info is None:
         raise ApiError(404, "no_image", "Картинки нет на сервере")
     part = _int(req, "part", 0, info["parts"] - 1, 0)
-    raw = blob().get("img/%s/%d" % (name, part), _token(ctx))
+    raw = blob().get("img/%s/%d" % (info.get("key") or name, part), _token(ctx))
     return {"data": base64.b64encode(raw).decode("ascii"), "parts": info["parts"], "size": info["size"]}
 
 
 def op_delete(req, ctx):
-    """Убрать доску с сервера (вместе с её картинками). У всех на планшетах доска остаётся."""
+    """Убрать доску с сервера (вместе с её картинками, кроме нужных другим доскам). У всех на планшетах доска остаётся."""
     b, key = _board(req)
     st = store()
     _check(st.get_board(b), key)

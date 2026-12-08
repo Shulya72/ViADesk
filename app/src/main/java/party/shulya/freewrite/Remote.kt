@@ -187,7 +187,10 @@ object Remote {
             val who = r.author.ifBlank { "коллега" }
             if (r.data == null) {
                 s.objs.remove(r.id)
-                s.tomb[r.id] = r.rev
+                // Удаление пришло с сервера — сервер его и помнит (принимает только более поздние правки), своя отметка не
+                // нужна (0.32.6). Раньше отметка ставилась на каждое удаление, а при каждом обновлении приложения доска
+                // перечитывалась целиком — и все удаления за всю жизнь доски копились отметками у каждого участника.
+                s.tomb.remove(r.id)
                 if (before[r.id] != null && after[r.id] == null) { n++; authors?.merge(who, 1, Int::plus) }
             } else {
                 val h = after[r.id] ?: continue
@@ -395,6 +398,8 @@ object Remote {
         val size = file.length()
         require(size > 0) { "пустая картинка" }
         val parts = ((size + CHUNK - 1) / CHUNK).toInt()
+        // Отпечаток содержимого (0.32.6): такой файл на сервере уже есть под другим именем — без загрузки и без места.
+        val sha = BoardImages.sha256(file)
         file.inputStream().buffered().use { input ->
             val buf = ByteArray(CHUNK)
             for (p in 0 until parts) {
@@ -406,7 +411,7 @@ object Remote {
                 }
                 val data = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
                 val o = t.call(req("img_put", boardId, key).put("file", file.name).put("part", p)
-                    .put("parts", parts).put("size", size).put("data", data))
+                    .put("parts", parts).put("size", size).put("sha", sha).put("data", data))
                 if (o.optBoolean("exists")) return
             }
         }

@@ -32,7 +32,7 @@ class BoardImages(context: Context, private val onReady: () -> Unit) {
 
     private val dir = File(context.filesDir, "note_images").apply { mkdirs() }
     private val main = Handler(Looper.getMainLooper())
-    private val exec = Executors.newFixedThreadPool(2)
+    private val exec = Executors.newFixedThreadPool(2) { r -> Thread(r, "board-images") }
     private val budget = min(Runtime.getRuntime().maxMemory() / 4, 160L shl 20).toInt()
     private val cache = object : LruCache<String, Bitmap>(budget) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
@@ -166,6 +166,14 @@ class BoardImages(context: Context, private val onReady: () -> Unit) {
         details.evictAll()
     }
 
+    /** Система просит память, доска не на экране (0.32.6): выгрузить картинки — понадобятся, загрузятся снова. Байт отпущено. */
+    fun trim(): Long {
+        val bytes = cache.size().toLong() + details.size().toLong()
+        cache.evictAll()
+        details.evictAll()
+        return bytes
+    }
+
     companion object {
         val LEVELS = intArrayOf(256, 1024, 2048)
         private const val ORIGINAL = 0
@@ -175,6 +183,20 @@ class BoardImages(context: Context, private val onReady: () -> Unit) {
         private fun key(file: String, level: Int) = "$file@$level"
 
         fun levelFile(dir: File, file: String, level: Int) = File(dir, file.substringBeforeLast('.') + "@" + level + ".jpg")
+
+        /** SHA-256 содержимого файла (0.32.6): сервер хранит одинаковые файлы один раз, PDF листов — имя по содержимому. */
+        fun sha256(f: File): String {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            f.inputStream().use { input ->
+                val buf = ByteArray(1 shl 16)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
 
         /** Удалить картинку и её уменьшенные копии. */
         fun deleteFiles(dir: File, file: String) {

@@ -1,0 +1,74 @@
+name: Yandex Cloud usage
+
+# Сколько места занято на сервере ViaDesk и чем: хранилище картинок и база (server/deploy/usage.py).
+# Только ЧТЕНИЕ: ничего не создаёт, не меняет и не удаляет. В журнал — только цифры
+# (репозиторий публичный: номера, адреса, имена файлов и названия досок не печатаются).
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'claude/storage-*'
+    paths:
+      - '.github/workflows/yc-usage.yml'
+      - 'server/deploy/usage.py'
+
+permissions:
+  contents: read
+
+jobs:
+  usage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install yc CLI and YDB SDK
+        run: |
+          curl -sSL https://storage.yandexcloud.net/yandexcloud-yc/install.sh | bash -s -- -i /opt/yc -n
+          echo "/opt/yc/bin" >> "$GITHUB_PATH"
+          pip install -q -r server/requirements.txt
+
+      - name: Sign in as service account
+        env:
+          YC_SA_JSON_CREDENTIALS: ${{ secrets.YC_SA_JSON_CREDENTIALS }}
+          YC_FOLDER_ID: ${{ secrets.YC_FOLDER_ID }}
+        run: |
+          umask 077
+          printf '%s' "$YC_SA_JSON_CREDENTIALS" > "$RUNNER_TEMP/key.json"
+          yc config profile create ci > /dev/null
+          yc config set service-account-key "$RUNNER_TEMP/key.json"
+          yc config set folder-id "$YC_FOLDER_ID"
+          yc iam create-token > /dev/null && echo "Вход роботом: работает"
+
+      - name: Find server resources (read only)
+        env:
+          YC_FOLDER_ID: ${{ secrets.YC_FOLDER_ID }}
+        run: |
+          set -euo pipefail
+          mask() { [ -n "$1" ] && echo "::add-mask::$1"; }
+          DB=$(yc ydb database get --name freewrite-db --format json)
+          EP=$(jq -r .endpoint <<<"$DB")
+          YDB_ENDPOINT="${EP%%/?database=*}"
+          YDB_DATABASE="${EP##*database=}"
+          mask "$YDB_DATABASE"
+          echo "YDB_ENDPOINT=$YDB_ENDPOINT" >> "$GITHUB_ENV"
+          echo "YDB_DATABASE=$YDB_DATABASE" >> "$GITHUB_ENV"
+          LIMIT=$(jq -r '.storage_config.storage_size_limit // .serverless_database.storage_size_limit // 0' <<<"$DB")
+          echo "DB_LIMIT=$LIMIT" >> "$GITHUB_ENV"
+          echo "База: $(jq -r .status <<<"$DB"), предел хранения $((LIMIT / 1048576)) МБ," \
+            "предел RU/с: $(jq -r '.serverless_database.throttling_rcu_limit // "нет"' <<<"$DB")"
+          BUCKET="freewrite-$(printf '%s' "$YC_FOLDER_ID" | sha256sum | cut -c1-12)"
+          mask "$BUCKET"
+          echo "BUCKET=$BUCKET" >> "$GITHUB_ENV"
+          yc storage bucket stats --name "$BUCKET" --format json \
+            | jq -r '"Бакет (по данным Яндекса): занято \((.used_size // "0" | tonumber) / 1048576 | floor) МБ из \((.max_size // "0" | tonumber) / 1048576 | floor) МБ"'
+          TOKEN=$(yc iam create-token)
+          mask "$TOKEN"
+          echo "IAM_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: What takes the space (read only)
+        run: python3 server/deploy/usage.py
+
+      - name: Remove key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/key.json"
