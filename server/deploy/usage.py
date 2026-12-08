@@ -9,6 +9,7 @@ img/<имя>/<n>). Каждая картинка проверяется: на н
 Репозиторий публичный: в журнал идут только цифры. Ни названий досок, ни имён файлов, ни ключей.
 Окружение: YDB_ENDPOINT, YDB_DATABASE, BUCKET, IAM_TOKEN (токен робота), DB_LIMIT (байт).
 """
+import hashlib
 import json
 import os
 import sys
@@ -103,6 +104,21 @@ def bucket_objects(bucket, token):
         if (root.findtext(ns + "IsTruncated") or "false") != "true":
             return out
         token_next = root.findtext(ns + "NextContinuationToken")
+
+
+def file_hash(bucket, token, name, parts):
+    """SHA-256 содержимого картинки (части по порядку) — только чтение."""
+    h = hashlib.sha256()
+    for i in range(parts):
+        req = urllib.request.Request("https://storage.yandexcloud.net/%s/%s" % (bucket, urllib.parse.quote("img/%s/%d" % (name, i))))
+        req.add_header("Authorization", "Bearer " + token)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                h.update(chunk)
+    return h.hexdigest()
 
 
 def main():
@@ -268,6 +284,29 @@ def main():
             if n:
                 print("  от %d до %d МБ: %4d шт., вместе %s" % (prev, s, n, mb(b)))
             prev = s
+
+    # 6. Одинаковые по содержимому файлы (под разными именами).
+    print("\n== Одинаковые файлы под разными именами ==")
+    groups = defaultdict(list)
+    for f, v in img.items():
+        if f in by_file:
+            groups[file_hash(os.environ["BUCKET"], os.environ["IAM_TOKEN"], f, v["parts"])].append(f)
+    once = sum(img[fs[0]]["bytes"] for fs in groups.values())
+    print("  Файлов %d, разных по содержимому %d" % (sum(len(fs) for fs in groups.values()), len(groups)))
+    print("  Если хранить каждый файл один раз: %s вместо %s" % (mb(once), mb(img_total)))
+    for k in sorted(set(kind_of(f) for f in img)):
+        fs_all = [fs for fs in groups.values() if kind_of(fs[0]) == k]
+        n = sum(len(fs) for fs in fs_all)
+        print("  %-14s файлов %4d, разных %4d: %10s → %s" % (k, n, len(fs_all), mb(sum(img[f]["bytes"] for fs in fs_all for f in fs)),
+                                                        mb(sum(img[fs[0]]["bytes"] for fs in fs_all))))
+    print("  Больше всего копий:")
+    for fs in sorted(groups.values(), key=lambda fs: -img[fs[0]]["bytes"] * (len(fs) - 1))[:12]:
+        if len(fs) < 2:
+            break
+        boards_of = sorted(set(label.get(img[f]["board"], 0) for f in fs))
+        used_n = sum(1 for f in fs if f in live)
+        print("    %8s × %2d копий (%s), на досках %d, доски %s" % (mb(img[fs[0]]["bytes"]), len(fs), kind_of(fs[0]),
+                                                                 used_n, ", ".join(str(b) for b in boards_of)))
     driver.stop()
 
 
