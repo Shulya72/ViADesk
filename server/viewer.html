@@ -43,6 +43,12 @@
   #stage { position: relative; flex: 1; overflow: hidden; background: var(--paper); touch-action: none; }
   #c { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; }
   #c.drag { cursor: grabbing; }
+  #c.edit { cursor: crosshair; }
+  #tools { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px; background: var(--paper); border-bottom: 1px solid var(--rule); }
+  #tools [aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+  .login-fields label { display: block; margin-bottom: 10px; }
+  .login-fields input { display: block; width: 100%; padding: 8px; font: inherit; }
+  #objectText { display: block; width: 100%; min-height: 6em; padding: 8px; font: inherit; margin-bottom: 8px; }
   #progress { position: absolute; left: 12px; bottom: 12px; background: var(--paper); border: 1px solid var(--rule); border-radius: 8px;
     padding: 4px 9px; font-size: 13px; color: var(--ink2); }
 
@@ -81,14 +87,13 @@
 <div id="login">
   <div class="card">
     <h1>FreeWrite</h1>
-    <p>Доска с планшета — для просмотра с компьютера. Введите код доски.</p>
+    <p>Откройте общую доску по коду из приложения или по присланной ссылке.</p>
     <form id="loginForm" autocomplete="off">
       <input id="code" maxlength="9" placeholder="XXXX-XXXX" inputmode="latin" spellcheck="false" autofocus>
       <div class="err" id="loginErr"></div>
       <div class="row" style="justify-content: flex-end"><button class="primary" type="submit" id="openBtn">Открыть</button></div>
     </form>
-    <p class="small">Код — в приложении FreeWrite под названием общей доски («код XXXX-XXXX») или ссылка, которую прислали.
-      На сайте доску можно только смотреть.</p>
+    <p class="small">По ссылке и коду доска открывается для просмотра.</p>
   </div>
 </div>
 
@@ -102,9 +107,21 @@
     <button id="fit" title="Показать всю доску">Вся доска</button>
     <button id="legendBtn">Статусы</button>
     <button id="summaryBtn">Сводка</button>
+    <button id="editLogin" hidden>Войти для правки</button>
+    <button id="journalBtn" hidden>Журнал</button>
     <button id="linkBtn" hidden title="Ссылка, по которой доску можно только смотреть">Ссылка для руководства</button>
-    <button id="logout" title="Забыть код на этом компьютере">Выйти</button>
+    <button id="logout" title="Закрыть доску">Закрыть доску</button>
   </header>
+  <div id="tools" role="group" aria-label="Инструменты доски" hidden>
+    <button data-tool="pan" aria-pressed="true">Рука</button>
+    <button data-tool="select" aria-pressed="false">Правка</button>
+    <button data-tool="text" aria-pressed="false">Текст</button>
+    <button data-tool="pen" aria-pressed="false">Перо</button>
+    <button data-tool="marker" aria-pressed="false">Маркер</button>
+    <button data-tool="erase" aria-pressed="false">Ластик</button>
+    <input id="inkColor" type="color" value="#16223a" aria-label="Цвет инструмента">
+    <span id="editState" role="status"></span>
+  </div>
   <div id="stage">
     <canvas id="c"></canvas>
     <div id="legend" hidden></div>
@@ -117,8 +134,7 @@
 
 <script>
 "use strict";
-// FreeWrite — сайт для просмотра общей доски (FW-003). Данные — тем же запросом pull, что у приложения,
-// картинки — img_get частями. Ничего не отправляет на доску: только смотреть.
+// Общая доска FreeWrite. Просмотр и правки используют тот же протокол, что и приложение.
 
 const API = location.origin + location.pathname;
 const $ = (id) => document.getElementById(id);
@@ -193,7 +209,7 @@ function statusBg(c) { const x = argb(c); const m = (v) => Math.floor(v + (255 -
 // ------------------------------------------------------------ доска
 
 const B = {
-  board: null, key: null, edit: false, title: "Доска", seq: 0,
+  board: null, key: null, edit: false, session: "", editor: "", viewCode: "", title: "Доска", seq: 0,
   objs: new Map(),      // id → {k, rev, d}
   order: [],            // порядок статусов (~order)
   // разобранное — пересобирается после каждой порции правок
@@ -1093,7 +1109,13 @@ function applyChanges(list) {
   }
 }
 
-async function pullAll(first) {
+let pendingPull = null;
+function pullAll(first) {
+  if (!pendingPull) pendingPull = fetchChanges(first).finally(() => { pendingPull = null; });
+  return pendingPull;
+}
+
+async function fetchChanges(first) {
   let more = true, got = 0;
   while (more) {
     const r = await api("pull", { board: B.board, key: B.key, since: B.seq });
@@ -1133,14 +1155,14 @@ let pollTimer = 0, lastOk = 0;
 function startPolling() {
   clearInterval(pollTimer);
   pollTimer = setInterval(async () => {
-    if (document.hidden) return;
+    if (document.hidden || savingEdit || flushingStrokes) return;
     try { await pullAll(false); lastOk = Date.now(); updateState(); }
     catch (e) { updateState(e.message); }
   }, 20000);
 }
 function updateState(err) {
   const t = lastOk ? new Date(lastOk).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }) : "";
-  $("state").textContent = (B.edit ? "только просмотр (код с правом правки)" : "только просмотр") + (err ? " · нет связи: " + err : t ? " · ✓ " + t : "");
+  $("state").textContent = (B.edit ? "Правка · " + B.editor : "только просмотр") + (err ? " · нет связи: " + err : t ? " · ✓ " + t : "");
   $("title").textContent = B.title;
   document.title = B.title + " — FreeWrite";
 }
@@ -1293,7 +1315,7 @@ function render() {
   for (const f of B.frames) if (visible(f.x, f.y, f.x + f.w, f.y + f.h)) ctx.strokeRect(f.x, f.y, f.w, f.h);
   // Штрихи.
   const minW = MIN_PX / z, fast = z < 0.6;
-  for (const s of B.strokes) {
+  for (const s of boardStrokes()) {
     if (!visible(s.l, s.t, s.r, s.b)) continue;
     const marker = s.kind === "marker";
     ctx.strokeStyle = css(s.color, marker ? 80 / 255 : null);
@@ -1447,6 +1469,7 @@ function endInteractSoon(ms) { clearTimeout(idleTimer); idleTimer = setTimeout((
 const pointers = new Map();
 let pinch = null;
 cv.addEventListener("pointerdown", (e) => {
+  if (beginEditPointer(e)) return;
   cv.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
   if (pointers.size === 2) {
@@ -1460,6 +1483,7 @@ cv.addEventListener("pointerdown", (e) => {
   cv.classList.add("drag");
 });
 cv.addEventListener("pointermove", (e) => {
+  if (moveEditPointer(e)) return;
   if (!pointers.has(e.pointerId)) return;
   pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
   if (pinch && pointers.size >= 2) {
@@ -1477,6 +1501,7 @@ cv.addEventListener("pointermove", (e) => {
   }
 });
 function pointerEnd(e) {
+  if (endEditPointer(e)) return;
   // Щелчок без сдвига — по вкладке плана таблицы.
   if (pointers.size === 1 && dragging && !dragging.moved && pointers.has(e.pointerId)) {
     if (planTabAt(e.offsetX / cam.z + cam.x, e.offsetY / cam.z + cam.y)) redraw(true);
@@ -1490,6 +1515,7 @@ cv.addEventListener("pointerup", pointerEnd);
 cv.addEventListener("pointercancel", pointerEnd);
 cv.addEventListener("wheel", (e) => {
   e.preventDefault();
+  if (inkGesture) return;
   beginInteract();
   // Колёсико мыши — приблизить/отдалить у курсора; щипок на тачпаде (ctrl) — тоже; прокрутка двумя пальцами
   // на тачпаде (есть сдвиг вбок или дробный шаг) и Shift+колёсико — сдвинуть доску.
@@ -1734,20 +1760,400 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal
 
 $("legendBtn").onclick = () => { const L = $("legend"); if (L.hidden) { buildLegend(); L.hidden = false; } else { L.hidden = true; highlight = null; redraw(true); } };
 $("summaryBtn").onclick = summary;
-$("linkBtn").onclick = async () => {
-  try {
-    const r = await api("view_link", { board: B.board, key: B.key });
-    const url = API + "?v=" + r.code.slice(0, 4) + "-" + r.code.slice(4);
-    openModal("Ссылка для руководства", `<p>По этой ссылке доску можно только смотреть — ничего не изменить. Код: <b>${r.code.slice(0, 4)}-${r.code.slice(4)}</b></p><div class="link">${esc(url)}</div>`,
-      [["Скопировать ссылку", () => copy(url)], ["Готово", closeModal, true]]);
-  } catch (e) { toast("Не удалось: " + e.message); }
+$("linkBtn").onclick = () => {
+  const code = displayCode(B.viewCode);
+  const url = API + "?v=" + code;
+  openModal("Ссылка для руководства", `<p>Код для просмотра <b>${esc(code)}</b></p><div class="link">${esc(url)}</div>`,
+    [["Скопировать ссылку", () => copy(url)], ["Готово", closeModal, true]]);
 };
 $("logout").onclick = () => {
-  lsSet("fw-viewer", null);
+  lsSet("fw-viewer-read", null);
   location.href = API;
 };
 
+// ------------------------------------------------------------ правки общей доски
+
+let editTool = "pan", editGesture = null, inkGesture = null, savingEdit = false, flushingStrokes = false;
+const strokeQueue = [];
+
+function* boardStrokes() {
+  yield* B.strokes;
+  for (const data of strokeQueue) yield prepStroke({ d: data });
+  if (inkGesture) yield prepStroke({ d: inkGesture.data });
+}
+
+async function flushStrokes() {
+  if (flushingStrokes || savingEdit) return;
+  flushingStrokes = true;
+  try {
+    while (B.edit && strokeQueue.length) {
+      await saveObject(null, "stroke", strokeQueue[0]);
+      strokeQueue.shift();
+      redraw(true);
+    }
+  } finally {
+    flushingStrokes = false;
+  }
+}
+const toolButtons = [...$("tools").querySelectorAll("[data-tool]")];
+
+function selectTool(tool) {
+  editTool = tool;
+  cv.classList.toggle("edit", tool !== "pan");
+  for (const button of toolButtons) button.setAttribute("aria-pressed", String(tool === button.dataset.tool));
+}
+for (const button of toolButtons) button.onclick = () => selectTool(button.dataset.tool);
+
+function editMessage(message) {
+  $("editState").textContent = message;
+  const feedback = $("objectFeedback");
+  if (feedback) feedback.textContent = message;
+}
+function editPoint(e) { return [e.offsetX / cam.z + cam.x, e.offsetY / cam.z + cam.y]; }
+function inkColor() { return (0xff000000 | parseInt($("inkColor").value.slice(1), 16)); }
+function objectId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+const webDevice = "web" + objectId().slice(0, 12);
+
+async function saveObject(base, kind, data, events = [], related = []) {
+  if (!B.edit || savingEdit) return false;
+  savingEdit = true;
+  editMessage("Сохраняю…");
+  try {
+    // Сначала получить правки телефона, чтобы форма со старыми данными не затёрла их.
+    await pullAll(false);
+    const targets = [{ base, kind, data }, ...related];
+    if (targets.some((target) => target.base && B.objs.get(target.base.id)?.rev !== target.base.rev)) {
+      editMessage("Предмет уже изменён. Откройте его заново.");
+      return false;
+    }
+    const id = base?.id || objectId();
+    const timestamp = Math.max(Date.now(), ...targets.map((target) => Number(target.base?.rev.slice(0, 13) || 0) + 1));
+    const prefix = String(timestamp).padStart(13, "0");
+    for (const event of events) targets.push({ kind: "event", data: { ...event, r: id, at: Date.now() } });
+    const changes = targets.map((target, index) => {
+      const targetId = index === 0 ? id : target.base?.id || objectId();
+      const rev = prefix + "." + String(index).padStart(4, "0") + "." + webDevice;
+      return { id: targetId, rev, base: target.base?.rev || "", k: target.kind,
+        ...(target.data ? { d: JSON.stringify({ ...target.data, id: targetId }) } : { x: 1 }) };
+    });
+    await api("web_push", { board: B.board, session: B.session, device: webDevice, changes });
+    // Применить ответ сервера через pull, не пропуская параллельные правки других устройств.
+    try {
+      await pullAll(false);
+      lastOk = Date.now();
+      updateState();
+      const current = B.objs.get(id);
+      editMessage((data ? current?.rev === changes[0].rev : !current) ? "Сохранено" : "Предмет уже изменён на другом устройстве");
+    } catch (e) {
+      editMessage("Правка отправлена. Обновлю доску, когда восстановится связь.");
+    }
+    return true;
+  } catch (e) {
+    if (e.code === "web_session") setEditor(null);
+    if (e.code === "edit_conflict") await pullAll(false).catch(() => {});
+    editMessage("Не удалось подтвердить сохранение: " + e.message);
+    return false;
+  } finally {
+    savingEdit = false;
+    if (strokeQueue.length) flushStrokes();
+  }
+}
+
+function fieldData(object) {
+  // Кэш размеров и раскладки нужен только при отрисовке сайта.
+  return Object.fromEntries(Object.entries(object).filter(([key]) => !key.startsWith("_")));
+}
+
+function hitObject(x, y, allowStroke) {
+  const inside = ({ l, t, r, b }) => x >= l && x <= r && y >= t && y <= b;
+  const objects = [...B.objs.values()].reverse();
+  for (const o of objects) {
+    const d = o.d;
+    if (o.k === "text" && inside({ l: d.x, t: d.y - d.size, r: d.x + textW(d), b: textBottom(d) })) return o;
+    if (o.k === "callout" && inside(calloutBox(d))) return o;
+    if (o.k === "row" && inside({ l: d.x, t: d.y, r: d.x + rowW(d), b: d.y + rowH(d) })) return o;
+    if (o.k === "sticker" && inside({ l: d.x, t: d.y, r: d.x + stickerW(d), b: d.y + 36 * d.scale })) return o;
+  }
+  if (!allowStroke) return null;
+  const tolerance = 8 / cam.z;
+  for (const o of objects) {
+    if (o.k !== "stroke") continue;
+    const stroke = prepStroke(o);
+    if (!stroke || !inside({ l: stroke.l - tolerance, t: stroke.t - tolerance,
+      r: stroke.r + tolerance, b: stroke.b + tolerance })) continue;
+    const p = stroke.p;
+    for (let i = 0; i < p.length; i += 3) {
+      const j = Math.max(0, i - 3);
+      const dx = p[i] - p[j], dy = p[i + 1] - p[j + 1];
+      const lengthSquared = dx * dx + dy * dy;
+      const ratio = lengthSquared ? Math.max(0, Math.min(1, ((x - p[j]) * dx + (y - p[j + 1]) * dy) / lengthSquared)) : 0;
+      if (Math.hypot(x - p[j] - dx * ratio, y - p[j + 1] - dy * ratio) <= tolerance + stroke.w / 2) return o;
+    }
+  }
+  return null;
+}
+
+function objectEditor(base, x, y) {
+  const kind = base?.k || "text";
+  const data = base ? fieldData(base.d) : { x, y: y + 24, size: 24, color: inkColor() };
+  const textKey = kind === "text" ? "text" : "title";
+  const hasText = kind !== "sticker";
+  const group = kind === "callout" ? "con" : "id";
+  const options = kind === "text" ? [] : statuses(group);
+  const textField = hasText ? '<label for="objectText">Текст</label><textarea id="objectText" maxlength="10000"></textarea>' : "";
+  const statusField = options.length ? '<label for="objectStatus">Статус</label> <select id="objectStatus">' +
+    options.map((option) => `<option value="${esc(option.id)}">${esc(option.name)}</option>`).join("") + '</select>' : "";
+  const checks = kind === "row" ? '<p><label><input id="objectCheck" type="checkbox"> Чек-лист</label> ' +
+    '<label><input id="objectDwg" type="checkbox"> DWG</label></p>' : "";
+  openModal(base ? "Правка предмета" : "Надпись", textField + statusField + checks + '<div id="objectFeedback" role="status"></div>', [
+    ["Отмена", closeModal],
+    ["Сохранить", async () => {
+      if (hasText) {
+        data[textKey] = $("objectText").value;
+        if (kind === "text" && !data.text.trim()) { $("objectText").focus(); return; }
+      }
+      if (options.length && $("objectStatus").value) data.sid = $("objectStatus").value;
+      if (kind === "row") {
+        data.ck = $("objectCheck").checked ? 1 : 0;
+        data.dwg = $("objectDwg").checked ? 1 : 0;
+      }
+      if (await saveObject(base, kind, data)) closeModal();
+    }, true]
+  ]);
+  if (hasText) { $("objectText").value = data[textKey] || ""; $("objectText").focus(); }
+  if (options.length) $("objectStatus").value = data.sid || options[0].id;
+  if (kind === "row") {
+    $("objectCheck").checked = !!data.ck;
+    $("objectDwg").checked = !!data.dwg;
+  }
+}
+
+function tableCellAt(x, y) {
+  for (const table of [...B.tables].reverse()) {
+    const scale = table.scale || 1;
+    const localX = (x - table.x) / scale, localY = (y - table.y) / scale;
+    if (localX < 0 || localY < TF.T) continue;
+    const layout = tLayout(table);
+    const row = layout.rows[Math.floor((localY - TF.T - layout.headH) / TF.R)];
+    const index = layout.colX.findIndex((right) => right > localX) - 1;
+    if (row && index >= 0) return { base: B.objs.get(row.id), column: layout.cols[index] };
+  }
+  return null;
+}
+
+const recFields = new Map(Object.entries({
+  uch: "u", zah: "z", con: "c", work: "w", nsch: "ns", aosr: "na", vol: "v", date: "d",
+  ck: "ck", dwg: "dwg", igs: "sid", dcust: "dc", dpto: "dp", who: "who", note: "n"
+}));
+
+function cellEditor({ base, column }) {
+  const key = column.k, part = partOf(key);
+  const oldValue = recVal(base.d, key);
+  const date = isDate(key) || column.ty === "date";
+  const numeric = isVolK(key) || column.ty === "num";
+  const mark = column.ty === "mark";
+  const options = isSt(key) ? statuses(TGROUP[key]).map((status) => [status.id, status.name]) :
+    column.ty === "list" ? [["", "—"], ...(column.op || []).map(([name]) => [name, name])] : null;
+  if (options && oldValue && !options.some(([value]) => value === oldValue)) options.unshift([oldValue, oldValue]);
+  const control = options ? '<select id="cellValue">' + options.map(([value, name]) =>
+    `<option value="${esc(value)}">${esc(name)}</option>`).join("") + '</select>' :
+    `<input id="cellValue" type="${date ? "date" : mark ? "checkbox" : "text"}" maxlength="1000" ${numeric ? 'inputmode="decimal"' : ""}>`;
+  openModal("Правка ячейки", `<label for="cellValue">${esc(colTitle(column))}</label> ${control}<div id="objectFeedback" role="status"></div>`, [
+    ["Отмена", closeModal],
+    ["Сохранить", async () => {
+      const input = $("cellValue");
+      let value = mark ? (input.checked ? "1" : "") : input.value.trim();
+      if (numeric && value) {
+        value = value.replace(",", ".");
+        if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value) || !Number.isFinite(Number(value))) {
+          editMessage("Введите число");
+          return;
+        }
+      }
+      if (value === oldValue) { closeModal(); return; }
+      const data = fieldData(base.d);
+      if (recFields.has(key)) data[recFields.get(key)] = value;
+      else {
+        const field = part ? "vp" : "x", entry = part || key;
+        data[field] = { ...data[field] };
+        if (value) data[field][entry] = value;
+        else delete data[field][entry];
+      }
+      const events = isSt(key) || isDate(key) || isVolK(key) ? [{ k: key, f: oldValue, t: value }] : [];
+      const related = [];
+      if (key === "igs") {
+        if (value === "i9") {
+          editMessage("Добавьте схему в сборку в приложении ViaDesk");
+          return;
+        }
+        const dateKey = value === "i2" ? "dcust" : value === "i3" ? "dpto" : null;
+        if (dateKey) {
+          const previous = recVal(base.d, dateKey);
+          const today = new Date().toLocaleDateString("sv-SE");
+          const leftStatus = [...B.objs.values()].some((item) => item.k === "event" && item.d.r === base.id &&
+            item.d.k === "igs" && item.d.f === value && new Date(item.d.at).toLocaleDateString("sv-SE") > previous);
+          if (previous !== today && (!previous || leftStatus)) {
+            data[recFields.get(dateKey)] = today;
+            events.push({ k: dateKey, f: previous, t: today, n: "статус в таблице" });
+          }
+        }
+        for (const item of B.vitems) {
+          if (item.r !== base.id) continue;
+          const statement = B.vedoms.find((v) => v.id === item.v);
+          if (!statement || statement.given || statement.kind === "list") continue;
+          const viaAn = value === "i6" && statement.kind === "cust";
+          if (!viaAn || item.via !== "an") {
+            related.push({ base: B.objs.get(item.id), kind: "vitem", data: viaAn ? { ...fieldData(item), via: "an" } : null });
+          }
+        }
+      }
+      if (await saveObject(base, "rec", data, events, related)) closeModal();
+    }, true]
+  ]);
+  const input = $("cellValue");
+  if (mark) input.checked = !!oldValue;
+  else input.value = oldValue;
+  input.focus();
+}
+
+function beginEditPointer(e) {
+  if (!B.edit || editTool === "pan" || pointers.size || e.button !== 0) return false;
+  if (editGesture || (savingEdit && editTool !== "pen" && editTool !== "marker")) return true;
+  const [x, y] = editPoint(e);
+  editGesture = { pointer: e.pointerId, tool: editTool, x, y, z: cam.z };
+  cv.setPointerCapture(e.pointerId);
+  if (editTool === "pen" || editTool === "marker") {
+    const marker = editTool === "marker";
+    inkGesture = { data: { kind: editTool, color: inkColor(), w: marker ? 16 : 3, pts: [x, y, 0.5] } };
+    redraw(true);
+  }
+  if (editTool === "select") editGesture.base = hitObject(x, y, false);
+  return true;
+}
+
+function moveEditPointer(e) {
+  if (!editGesture || editGesture.pointer !== e.pointerId) return false;
+  if (inkGesture) {
+    const pts = inkGesture.data.pts;
+    const [x, y] = editPoint(e);
+    if (pts.length < 24000 && Math.hypot(x - pts.at(-3), y - pts.at(-2)) * cam.z >= 1) {
+      pts.push(x, y, 0.5);
+      redraw(true);
+    }
+  }
+  return true;
+}
+
+function endEditPointer(e) {
+  if (!editGesture || editGesture.pointer !== e.pointerId) return false;
+  const gesture = editGesture;
+  const [x, y] = editPoint(e);
+  const ink = inkGesture;
+  editGesture = inkGesture = null;
+  if (ink) redraw(true);
+  if (e.type === "pointercancel") return true;
+  if (ink) {
+    strokeQueue.push(ink.data);
+    flushStrokes();
+  } else if (gesture.tool === "text") {
+    objectEditor(null, x, y);
+  } else if (gesture.tool === "select" && gesture.base) {
+    const { base } = gesture;
+    const dx = x - gesture.x, dy = y - gesture.y;
+    if (Math.hypot(dx, dy) * gesture.z < 4) objectEditor(base, x, y);
+    else {
+      const data = fieldData(base.d);
+      data.x += dx;
+      data.y += dy;
+      saveObject(base, base.k, data);
+    }
+  } else if (gesture.tool === "select" && Math.hypot(x - gesture.x, y - gesture.y) * gesture.z < 4) {
+    const cell = tableCellAt(x, y);
+    if (cell?.base) cellEditor(cell);
+  } else if (gesture.tool === "erase") {
+    const base = hitObject(x, y, true);
+    if (base) openModal("Удалить предмет?", '<div id="objectFeedback" role="status"></div>', [
+      ["Отмена", closeModal],
+      ["Удалить", async () => { if (await saveObject(base, base.k, null)) closeModal(); }, true]
+    ]);
+  }
+  return true;
+}
+
 // ------------------------------------------------------------ вход
+
+function setEditor(auth) {
+  B.edit = !!auth;
+  B.session = auth?.session || "";
+  B.editor = auth?.name || "";
+  $("tools").hidden = $("journalBtn").hidden = !auth;
+  $("editLogin").textContent = auth ? "Выйти из аккаунта" : "Войти для правки";
+  if (!auth) {
+    strokeQueue.length = 0;
+    editGesture = inkGesture = null;
+    selectTool("pan");
+  }
+  updateState();
+  resize();
+}
+
+$("editLogin").onclick = () => {
+  if (B.edit) { setEditor(null); return; }
+  openModal("Вход для редактирования", `
+    <form id="editLoginForm" class="login-fields">
+      <label>Имя и фамилия <input name="name" autocomplete="username" maxlength="81" required></label>
+      <label>Пароль <input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
+      <p class="small">Пароль задаётся в приложении ViaDesk.</p>
+      <div class="err" id="editLoginError" role="status"></div>
+      <button class="primary" type="submit">Войти</button>
+    </form>`, [["Отмена", closeModal]]);
+  const form = $("editLoginForm");
+  form.elements.name.focus();
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const submit = form.querySelector("button");
+    const error = $("editLoginError");
+    submit.disabled = true;
+    error.textContent = "";
+    try {
+      const auth = await api("web_login", { board: B.board, name: form.elements.name.value, password: form.elements.password.value });
+      if (form.isConnected && !$("modal").hidden) { setEditor(auth); closeModal(); }
+    } catch (e) { error.textContent = e.message; }
+    finally { form.elements.password.value = ""; submit.disabled = false; }
+  };
+};
+
+const historyNames = { text: "надпись", stroke: "штрих", sticker: "метка", row: "строка ИД", callout: "выноска",
+  table: "таблица", rec: "строка таблицы", vedom: "ведомость", vitem: "схема", zone: "область плана",
+  image: "картинка", fill: "заливка", frame: "раздел", status: "статус", meta: "настройки доски" };
+
+async function showJournal(before = 0) {
+  const session = B.session;
+  openModal("Журнал изменений", '<p id="journalLoading">Загрузка…</p>', [["Закрыть", closeModal]]);
+  const loading = $("journalLoading");
+  try {
+    const result = await api("web_history", { board: B.board, session, before, limit: 40 });
+    if (!loading.isConnected || $("modal").hidden) return;
+    const list = (result.entries || []).map((entry) => {
+      let label = "";
+      try { const previous = JSON.parse(entry.d); label = previous.title || previous.text || previous.name || ""; } catch {}
+      const time = new Date(entry.at).toLocaleString("ru-RU");
+      return `<p><b>${esc(entry.by || "Без имени")}</b> · ${esc(time)}<br>
+        ${entry.bx ? "Удаление" : "Изменение"} · ${esc(historyNames[entry.k] || "предмет")}${label ? " · " + esc(String(label).slice(0, 180)) : ""}</p>`;
+    }).join("");
+    const buttons = [["Закрыть", closeModal]];
+    if (result.more && result.next) buttons.unshift(["Раньше", () => showJournal(result.next)]);
+    openModal("Журнал изменений", list || "<p>Записей пока нет.</p>", buttons);
+  } catch (e) {
+    if (e.code === "web_session") setEditor(null);
+    loading.textContent = e.message;
+  }
+}
+$("journalBtn").onclick = () => showJournal();
+
+function displayCode(code) { return code.slice(0, 4) + "-" + code.slice(4); }
 
 function normCode(s) { return String(s || "").toUpperCase().replace(/[\s-]/g, "").replace(/0/g, "O").replace(/1/g, "I"); }
 $("code").addEventListener("input", (e) => {
@@ -1765,24 +2171,20 @@ $("loginForm").addEventListener("submit", async (e) => {
 });
 
 async function openByCode(code) {
-  let r, edit = false;
-  try { r = await api("view", { code }); }
-  catch (e) {
-    if (e.code !== "no_view") throw e;
-    r = await api("join", { invite: code }); edit = true; // код доски из приложения
-  }
-  const sess = { board: r.board, key: r.key, edit, title: r.title || "Доска" };
-  lsSet("fw-viewer", JSON.stringify(sess));
-  history.replaceState(null, "", API + "?v=" + code.slice(0, 4) + "-" + code.slice(4));
+  const r = await api("web_view", { code });
+  const sess = { board: r.board, key: r.key, viewCode: r.code, title: r.title || "Доска" };
+  lsSet("fw-viewer-read", JSON.stringify(sess));
+  history.replaceState(null, "", API + "?v=" + displayCode(r.code));
   await start(sess);
 }
 
 async function start(sess) {
-  Object.assign(B, { board: sess.board, key: sess.key, edit: !!sess.edit, title: sess.title, seq: 0 });
+  Object.assign(B, { board: sess.board, key: sess.key, viewCode: sess.viewCode || "", title: sess.title, seq: 0 });
   B.objs.clear();
   $("login").hidden = true; $("app").hidden = false;
-  $("linkBtn").hidden = !B.edit;
-  resize();
+  $("linkBtn").hidden = !B.viewCode;
+  $("editLogin").hidden = false;
+  setEditor(null);
   // Вид — как оставили в прошлый раз на этом компьютере; первый раз — вся доска.
   let saved = null;
   try { saved = JSON.parse(lsGet("fw-cam-" + B.board) || "null"); } catch (e) { saved = null; }
@@ -1793,7 +2195,7 @@ async function start(sess) {
     await pullAll(true);
     lastOk = Date.now();
   } catch (e) {
-    if (e.status === 403 || e.status === 404) { lsSet("fw-viewer", null); throw new Error("Доступ к доске закрыт — попросите новую ссылку"); }
+    if (e.status === 403 || e.status === 404) { lsSet("fw-viewer-read", null); throw new Error("Доступ к доске закрыт — попросите новую ссылку"); }
     updateState(e.message);
   }
   progress(null); showImgProgress();
@@ -1806,7 +2208,8 @@ async function start(sess) {
 (async function boot() {
   const q = new URLSearchParams(location.search);
   const v = q.get("v") || location.hash.replace("#", "");
-  const saved = lsGet("fw-viewer");
+  lsSet("fw-viewer", null);
+  const saved = lsGet("fw-viewer-read");
   if (v) {
     $("code").value = normCode(v).slice(0, 4) + "-" + normCode(v).slice(4, 8);
     try { await openByCode(normCode(v)); return; } catch (e) { $("login").hidden = false; $("app").hidden = true; $("loginErr").textContent = e.message; return; }

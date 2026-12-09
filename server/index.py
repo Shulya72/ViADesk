@@ -26,12 +26,14 @@ SHA-256 файла (sha): такой файл уже есть под други�
 остаются отметкой — чтобы удаление дошло до всех устройств.
 """
 import base64
+import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
 import time
+import unicodedata
 
 from fw_errors import ApiError, forbidden, not_found
 
@@ -246,19 +248,28 @@ def op_info(req, ctx):
     return out
 
 
+def _ensure_view(st, board):
+    if board.get("view_code") and board.get("view_key"):
+        return board["view_code"], board["view_key"]
+    for _ in range(5):
+        code = _new_invite()
+        if st.find_invite(code) is None and st.find_view(code) is None:
+            return st.set_view(board["board_id"], board["secret"], code, secrets.token_urlsafe(18))
+    raise ApiError(500, "invite", "Не удалось придумать код")
+
+
 def op_view_link(req, ctx):
     """Код «только смотреть» для сайта (руководству): создаётся один раз, потом — тот же."""
     b, key = _board(req)
     st = store()
-    _check(st.get_board(b), key)
-    for _ in range(5):
-        code = _new_invite()
-        if st.find_invite(code) is None and st.find_view(code) is None:
-            break
-    else:
-        raise ApiError(500, "invite", "Не удалось придумать код")
-    code, _vkey = st.set_view(b, key, code, secrets.token_urlsafe(18))
+    board = _check(st.get_board(b), key)
+    code, _ = _ensure_view(st, board)
     return {"board": b, "code": code}
+
+
+def _view_response(board, key):
+    return {"board": board["board_id"], "key": key, "title": board["title"],
+            "seq": board["seq"], "view": True}
 
 
 def op_view(req, ctx):
@@ -269,11 +280,129 @@ def op_view(req, ctx):
     board = st.get_board(b) if b else None
     if board is None or not board.get("view_key"):
         raise ApiError(404, "no_view", "Код не найден — проверьте, нет ли опечатки")
-    return {"board": board["board_id"], "key": board["view_key"], "title": board["title"],
-            "seq": board["seq"], "view": True}
+    return dict(_view_response(board, board["view_key"]), code=board["view_code"])
 
 
-def _changes(req) -> list:
+def op_web_view(req, ctx):
+    """На сайте оба вида ссылки открывают доску с ключом только для чтения."""
+    try:
+        return op_view(req, ctx)
+    except ApiError as err:
+        if err.code != "no_view":
+            raise
+    code = normalize_invite(_str(req, "code", limit=40))
+    st = store()
+    b = st.find_invite(code) if len(code) == 8 else None
+    board = st.get_board(b) if b else None
+    if board is None:
+        raise ApiError(404, "no_view", "Код не найден — проверьте, нет ли опечатки")
+    view_code, key = _ensure_view(st, board)
+    return dict(_view_response(board, key), code=view_code)
+
+
+# Веб-аккаунт: один пароль для имени профиля, доступ к доскам выдаётся из приложения.
+def _author_login(name):
+    return " ".join(unicodedata.normalize("NFKC", name).split()).casefold()
+
+
+def _password_digest(password, salt):
+    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
+
+
+def _web_password(req):
+    password = _str(req, "password", limit=128)
+    if len(password) < 8:
+        raise ApiError(400, "password_short", "Пароль должен содержать не менее 8 символов")
+    return password
+
+
+def op_web_enroll(req, ctx):
+    b, key = _board(req)
+    st = store()
+    _check(st.get_board(b), key)
+    name = " ".join(_str(req, "name", limit=81).split())
+    if not name:
+        raise ApiError(400, "bad_name", "Укажите имя в профиле приложения")
+    login = _author_login(name)
+    password = _web_password(req)
+    salt = secrets.token_hex(16)
+    account = {"name": name, "salt": salt, "digest": _password_digest(password, salt), "boards": [b]}
+
+    def add_board(existing):
+        if existing is None:
+            return account
+        if not hmac.compare_digest(existing["digest"], _password_digest(password, existing["salt"])):
+            raise ApiError(409, "name_in_use", "Для этого имени уже задан пароль. Введите тот же пароль.")
+        if b not in existing["boards"]:
+            return dict(existing, boards=existing["boards"] + [b])
+        return existing
+
+    st.update_web_account(login, add_board)
+    return {"ok": True}
+
+
+def _web_signature(account, payload):
+    return hmac.new(bytes.fromhex(account["digest"]), b"viadesk-web-v1." + payload.encode(), hashlib.sha256).hexdigest()
+
+
+def op_web_login(req, ctx):
+    b = _str(req, "board", BOARD_RE)
+    login = _author_login(_str(req, "name", limit=81))
+    password = _web_password(req)
+    st = store()
+    account = st.get_web_account(login)
+    salt = account["salt"] if account else "0" * 32
+    digest = _password_digest(password, salt)
+    if not account or not hmac.compare_digest(account["digest"], digest) or b not in account["boards"]:
+        raise ApiError(403, "bad_login", "Проверьте имя, пароль и доступ к этой доске")
+    board = st.get_board(b)
+    if board is None:
+        raise not_found()
+    payload = base64.urlsafe_b64encode(json.dumps([login, b, now_ms() + 8 * 60 * 60 * 1000]).encode()).decode()
+    return {"session": payload + "." + _web_signature(account, payload), "name": account["name"]}
+
+
+def _web_editor(req):
+    b = _str(req, "board", BOARD_RE)
+    token = _str(req, "session", required=False, limit=4096)
+    try:
+        payload, signature = token.split(".", 1)
+        login, board_id, expires = json.loads(base64.b64decode(payload, altchars=b"-_", validate=True))
+        if not isinstance(login, str) or board_id != b or not isinstance(expires, int) or expires <= now_ms():
+            raise ValueError()
+    except (TypeError, ValueError):
+        raise ApiError(403, "web_session", "Войдите для редактирования") from None
+    st = store()
+    account = st.get_web_account(login)
+    if not account or b not in account["boards"] or not hmac.compare_digest(_web_signature(account, payload).encode(), signature.encode()):
+        raise ApiError(403, "web_session", "Войдите для редактирования")
+    board = st.get_board(b)
+    if board is None:
+        raise not_found()
+    return board, account["name"]
+
+
+def op_web_push(req, ctx):
+    board, name = _web_editor(req)
+    changes = _changes(req, check_base=True)
+    for change in changes:
+        if change["kind"] == "event" and not change["deleted"]:
+            try:
+                event = json.loads(change["body"])
+                event["who"] = name
+                change["body"] = json.dumps(event, ensure_ascii=False)
+            except (ValueError, TypeError):
+                raise ApiError(400, "bad_event", "Неверные данные истории") from None
+    seq, applied = store().push(board["board_id"], board["secret"], changes, _device(req), now_ms(), MAX_OBJECTS, name)
+    return {"seq": seq, "applied": applied, "ignored": len(changes) - applied}
+
+
+def op_web_history(req, ctx):
+    board, _ = _web_editor(req)
+    return op_history(dict(req, key=board["secret"]), ctx)
+
+
+def _changes(req, check_base=False) -> list:
     items = req.get("changes")
     if not isinstance(items, list) or len(items) > MAX_CHANGES:
         raise ApiError(400, "bad_changes", "Неверный список правок")
@@ -290,7 +419,13 @@ def _changes(req) -> list:
         body = "" if deleted else _str(c, "d", limit=MAX_BODY)
         prev = best.get(cid)
         if prev is None or rev > prev["rev"]:
-            best[cid] = {"id": cid, "rev": rev, "kind": kind, "deleted": deleted, "body": body}
+            change = {"id": cid, "rev": rev, "kind": kind, "deleted": deleted, "body": body}
+            if check_base:
+                base = _str(c, "base", limit=35)
+                if base and not REV_RE.fullmatch(base):
+                    raise ApiError(400, "bad_base", "Неверная версия предмета")
+                change["base"] = base
+            best[cid] = change
     return list(best.values())
 
 
@@ -501,6 +636,11 @@ OPS = {
     "delete": op_delete,
     "view_link": op_view_link,
     "view": op_view,
+    "web_view": op_web_view,
+    "web_enroll": op_web_enroll,
+    "web_login": op_web_login,
+    "web_push": op_web_push,
+    "web_history": op_web_history,
     "history": op_history,
     "tpl_list": op_tpl_list,
     "tpl_put": op_tpl_put,
