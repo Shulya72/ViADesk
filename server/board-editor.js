@@ -1391,7 +1391,7 @@ function startElements(table, sheet, tool, address = null) {
 function hintElementTool(tool) {
   const hints = { magic: "Коснитесь внутри элемента; при разрыве увеличьте зазор.",
     rect: "Протяните от угла до угла.", circle: "Протяните по диагонали области.",
-    points: "Отметьте вершины, затем коснитесь первой точки или нажмите «Готово».",
+    points: "Отметьте вершины, затем нажмите «Замкнуть» или коснитесь первой точки. «Готово» сохраняет разметку.",
     erase: "Касайтесь элементов, которые нужно убрать.", split: "Проведите линию поперёк элемента по месту шва.",
     brush: "Проведите кистью по стенам.", cut: "Проведите по части контура, которую нужно убрать." };
   const address = zoneCapture?.address;
@@ -1432,6 +1432,12 @@ function showElementTools() {
     action("Зазор −", () => { state.gap = Math.max(0, state.gap - 1); showElementTools(); });
     action("+ (" + state.gap + ")", () => { state.gap = Math.min(elementGaps.length - 1, state.gap + 1); showElementTools(); });
   }
+  if (state.tool === "points") action("Замкнуть", () => {
+    if (!validElementPoints(state.points)) { editMessage("Отметьте минимум три вершины, образующие контур."); return; }
+    closeElementPoints(state);
+    hintElementTool(state.tool);
+    redraw(true);
+  });
   if (!state.address) action("Найти…", () => {
     if (state.points.length || state.pieces.length || state.changes.size) { editMessage("Сначала нажмите «Готово» или «Отмена» для текущей разметки."); return; }
     cancelZone();
@@ -1461,8 +1467,12 @@ function elementPiece(state, pts, source = null, holes = []) {
   return zone;
 }
 
+function validElementPoints(points) {
+  return points.length >= 6 && ringArea(points, 1) > 1e-8;
+}
+
 function closeElementPoints(state) {
-  if (state.points.length >= 6 && ringArea(state.points, 1) > 1e-8) {
+  if (validElementPoints(state.points)) {
     keepElementUndo(state);
     state.pieces.push(elementPiece(state, state.points.slice()));
   }

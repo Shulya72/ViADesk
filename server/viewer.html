@@ -1618,6 +1618,8 @@ cv.addEventListener("wheel", (e) => {
   endInteractSoon(160);
 }, { passive: false });
 window.addEventListener("resize", resize);
+// Панель инструментов может менять высоту холста без изменения окна.
+new ResizeObserver(resize).observe(cv);
 
 function fitRect(l, t, r, b) {
   if (!(r > l && b > t)) return;
