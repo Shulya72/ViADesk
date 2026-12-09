@@ -1,0 +1,981 @@
+"use strict";
+
+const editorFeedback = '<div id="objectFeedback" role="status"></div>';
+
+function editorForm(title, fields, submit, label = "Сохранить") {
+  openModal(title, '<form id="boardEditorForm" class="board-editor-form">' + fields + editorFeedback + '</form>', [
+    ["Отмена", closeModal],
+    [label, () => $("boardEditorForm").requestSubmit(), true]
+  ]);
+  const form = $("boardEditorForm");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (form.inProgress || !B.edit) return;
+    form.inProgress = true;
+    const buttons = [...$("mButtons").querySelectorAll("button")];
+    for (const button of buttons) button.disabled = true;
+    try {
+      await submit(new FormData(form));
+    } catch (error) {
+      if (form.isConnected) editMessage(error.message);
+    } finally {
+      form.inProgress = false;
+      for (const button of buttons) button.disabled = false;
+    }
+  });
+}
+
+function inputField(label, name, value = "", options = "") {
+  return `<label>${esc(label)}<input name="${name}" value="${esc(value)}" maxlength="200" ${options}></label>`;
+}
+
+function selectField(label, name, options, value) {
+  return `<label for="boardField-${name}">${esc(label)}</label><select id="boardField-${name}" name="${name}">${options.map(([key, text]) =>
+    `<option value="${esc(key)}"${value === key ? " selected" : ""}>${esc(text)}</option>`).join("")}</select>`;
+}
+
+function editorChoice(title, entries, create) {
+  const html = '<div class="board-editor-list">' + entries.map((entry, index) =>
+    `<button type="button" data-index="${index}">${esc(entry.label)}</button>`).join("") + '</div>';
+  openModal(title, html, [["Закрыть", closeModal], ["Создать", create, true]]);
+  for (const button of $("mBody").querySelectorAll("[data-index]")) button.onclick = entries[Number(button.dataset.index)].open;
+}
+
+function editorActionButtons(actions) {
+  const row = document.createElement("div");
+  row.className = "board-editor-actions";
+  for (const [label, run] of actions) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.onclick = () => { if (!$("boardEditorForm")?.inProgress) run(); };
+    row.appendChild(button);
+  }
+  $("mBody").appendChild(row);
+}
+
+function editorToday() { return new Date().toLocaleDateString("sv-SE"); }
+
+function editorPlacement() {
+  const scales = [...B.tables, ...B.vedoms].map((item) => item.scale || 1).sort((a, b) => a - b);
+  const scale = scales[Math.floor(scales.length / 2)] || 1;
+  const x = cam.x + 36 / cam.z;
+  let y = cam.y + 36 / cam.z;
+  const boxes = [...B.tables.map(tableBox), ...B.vedoms.map(vedomBox),
+    ...B.images.map((img) => ({ l: img.x, t: img.y, r: img.x + img.w, b: img.y + img.h }))];
+  for (const box of boxes.sort((a, b) => a.t - b.t)) {
+    if (box.r > x && box.l < x + 900 * scale && box.b > y && box.t <= y) y = box.b + 40 * scale;
+  }
+  return { x, y, scale };
+}
+
+function changeFor(kind, existing, data) { return { kind, base: existing, data }; }
+
+function confirmEditorDelete(title, base, related = [], events = []) {
+  openModal(title, editorFeedback, [["Отмена", closeModal], ["Удалить", async () => {
+    if (await saveObject(base, base.k, null, events, related)) closeModal();
+  }, true]]);
+}
+
+$("tablesEditor").onclick = () => editorChoice("Таблицы и планы", B.tables.map((table) => ({
+  label: fullTitle(table) || "Без шифра", open: () => tableEditor(B.objs.get(table.id))
+})), () => tableEditor(null));
+
+function tableEditor(base) {
+  const table = base?.d || { ...editorPlacement(), kind: "custom", title: "" };
+  const kinds = [["custom", "Пустая таблица"], ...Object.entries(KINDS).map(([key, value]) => [key, value.section + " · " + value.name])];
+  const fields = inputField("Шифр или название", "title", table.title, "required") +
+    (base ? "" : selectField("Вид", "kind", kinds, table.kind));
+  editorForm(base ? "Таблица ИД" : "Новая таблица ИД", fields, async (values) => {
+    const title = String(values.get("title")).trim();
+    if (!title) throw new Error("Укажите шифр или название таблицы");
+    const data = { ...fieldData(table), title };
+    if (!base) data.kind = values.get("kind");
+    if (await saveObject(base, "table", data)) closeModal();
+  });
+  if (!base) return;
+  editorActionButtons([
+    ["Добавить строку", () => newTableRow(base)],
+    ["Правка нескольких строк", () => bulkRowsEditor(base)],
+    ["Столбцы", () => editTableColumns(base)],
+    ["Положение и размер", () => positionEditor(base)],
+    ["Листы плана", () => sheetEditor(base)],
+    ["Показать на доске", () => { closeModal(); const box = tableBox(table); fitRect(box.l, box.t, box.r, box.b); }],
+    ["Удалить таблицу", () => {
+      const records = new Set(B.recs.filter((row) => row.t === table.id).map((row) => row.id));
+      const related = [...B.objs.values()].filter((item) => (item.k === "rec" || item.k === "zone") && item.d.t === table.id ||
+        item.k === "event" && records.has(item.d.r)).map((item) => changeFor(item.k, item, null));
+      confirmEditorDelete("Удалить таблицу, её строки и разметку?", base, related);
+    }]
+  ]);
+}
+
+function newTableRow(base) {
+  const table = base.d;
+  const keys = ["uch", "zah", "con", "work", "nsch", "aosr", "note"];
+  const fields = keys.map((key) => inputField(TNAME[key], key, "")).join("");
+  editorForm("Новая строка ИД", fields, async (values) => {
+    const row = { t: table.id, o: Math.max(0, ...tRows(table).map((r) => Number(r.o) || 0)) + 1,
+      sid: "i0", ck: "k0", dwg: "d0" };
+    for (const key of keys) row[recFields.get(key)] = String(values.get(key)).trim();
+    if (!keys.some((key) => row[recFields.get(key)])) throw new Error("Заполните хотя бы одно поле строки");
+    if (await saveObject(null, "rec", row, [], [changeFor("table", base, fieldData(table))])) closeModal();
+  });
+}
+
+function editTableColumns(base) {
+  const columns = tAllCols(base.d);
+  const fields = columns.map((column, index) => inputField(colTitle(column), "n" + index, column.n || "",
+    'placeholder="' + esc(colTitle(column)) + '"') +
+    `<label class="check"><input type="checkbox" name="c${index}"${column.h ? "" : " checked"}> Показывать столбец</label>`).join("");
+  editorForm("Столбцы таблицы", fields, async (values) => {
+    const cols = columns.map((column, index) => ({ ...column, n: String(values.get("n" + index)).trim(),
+      h: values.has("c" + index) ? 0 : 1 }));
+    if (!cols.some((column) => !column.h)) throw new Error("Оставьте хотя бы один столбец");
+    if (await saveObject(base, "table", { ...fieldData(base.d), cols })) closeModal();
+  });
+  editorActionButtons([["Добавить столбец", () => newTableColumn(base)]]);
+}
+
+function newTableColumn(base) {
+  const types = [["", "Текст"], ["num", "Число"], ["date", "Дата"], ["mark", "Отметка"], ["list", "Список"]];
+  editorForm("Новый столбец", inputField("Название", "name", "", "required") +
+    selectField("Тип", "type", types, "text") + '<label>Варианты списка (по одному на строку)<textarea name="options" maxlength="2000"></textarea></label>',
+  async (values) => {
+    const name = String(values.get("name")).trim();
+    const type = values.get("type");
+    const options = [...new Set(values.get("options").split(/\r?\n/).map((value) => value.trim()).filter(Boolean))];
+    if (!name) throw new Error("Укажите название столбца");
+    if (type === "list" && !options.length) throw new Error("Добавьте варианты списка");
+    const column = { k: "c" + objectId().slice(0, 12), n: name, ty: type };
+    if (type === "list") column.op = options.map((value) => [value, inkColor()]);
+    const table = { ...fieldData(base.d), cols: [...tAllCols(base.d), column] };
+    if (await saveObject(base, "table", table)) editTableColumns(B.objs.get(base.id));
+  });
+}
+
+function editBoardObjectAt(x, y) {
+  if (planTabAt(x, y)) { redraw(true); return; }
+  const within = (box) => x >= box.l && x <= box.r && y >= box.t && y <= box.b;
+  const vedom = [...B.vedoms].reverse().find((item) => within(vedomBox(item)));
+  if (vedom) { statementEditor(B.objs.get(vedom.id)); return; }
+  const table = [...B.tables].reverse().find((item) => within(tableBox(item)));
+  if (table) {
+    const base = B.objs.get(table.id);
+    const zone = planZoneAt(table, x, y);
+    if (zone) zoneEditor(base, curSheet(table), zone);
+    else tableEditor(base);
+    return;
+  }
+  const image = [...B.images].reverse().find((item) => within({ l: item.x, t: item.y, r: item.x + item.w, b: item.y + item.h }));
+  if (image) positionEditor(B.objs.get(image.id));
+}
+
+function positionEditor(base) {
+  const current = base.d;
+  const image = base.k === "image";
+  const label = image ? "Ширина" : "Масштаб";
+  const ratio = image ? current.w : current.scale || 1;
+  editorForm("Положение и размер", inputField("По горизонтали", "x", current.x, 'type="number" step="any" required') +
+    inputField("По вертикали", "y", current.y, 'type="number" step="any" required') +
+    inputField(label, "size", ratio, 'type="number" step="any" min="0.0001" required'), async (values) => {
+      const x = Number(values.get("x")), y = Number(values.get("y")), size = Number(values.get("size"));
+      if (![x, y, size].every(Number.isFinite) || size <= 0) throw new Error("Укажите координаты и положительный размер");
+      if (current.lk) throw new Error("Открепите предмет, чтобы перемещать или менять размер");
+      const dimensions = image ? { w: size, h: current.h * size / current.w } : { scale: size };
+      if (await saveObject(base, base.k, { ...fieldData(current), x, y, ...dimensions })) closeModal();
+    });
+  if (image || base.k === "table") editorActionButtons([[current.lk ? "Открепить" : "Закрепить", async () => {
+    const data = fieldData(current);
+    if (data.lk) delete data.lk; else data.lk = 1;
+    if (await saveObject(base, base.k, data)) positionEditor(B.objs.get(base.id));
+  }]]);
+  if (image && !current.lk) editorActionButtons([["Удалить страницу", () => confirmEditorDelete("Удалить страницу с доски?", base)]]);
+}
+
+function nextStatementNumber(kind) {
+  const max = B.vedoms.filter((v) => v.kind === kind).reduce((n, v) => Math.max(n, Number(String(v.num).match(/\d+\s*$/)?.[0] || 0)), 0);
+  return vKind({ kind })[1] + "-" + (max + 1);
+}
+
+function statementItem(vedom, rec, order) {
+  const table = B.tables.find((t) => t.id === rec.t);
+  return { v: vedom.id, r: rec.id, o: order, lt: table ? fullTitle(table) : "", lu: rec.u || "",
+    lz: rec.z || "", lc: rec.c || "", lw: rec.w || "", via: vedom.kind === "cust" && rec.sid === "i6" ? "an" : "" };
+}
+
+function waitingForStatement(rec, except) {
+  return B.vitems.some((item) => {
+    if (item.r !== rec.id || item.res || item.v === except) return false;
+    const v = B.objs.get(item.v)?.d;
+    return v && v.kind !== "list" && (!v.given || vAnswers(v));
+  });
+}
+
+function applyIgsTransition(base, data, value, events, related) {
+  const dateKey = value === "i2" ? "dcust" : value === "i3" ? "dpto" : null;
+  if (dateKey) {
+    const previous = recVal(base.d, dateKey);
+    const today = new Date().toLocaleDateString("sv-SE");
+    const leftStatus = [...B.objs.values()].some((item) => item.k === "event" && item.d.r === base.id &&
+      item.d.k === "igs" && item.d.f === value && new Date(item.d.at).toLocaleDateString("sv-SE") > previous);
+    if (previous !== today && (!previous || leftStatus)) {
+      data[recFields.get(dateKey)] = today;
+      events.push({ k: dateKey, f: previous, t: today, n: "статус в таблице" });
+    }
+  }
+  for (const item of B.vitems) {
+    if (item.r !== base.id) continue;
+    const statement = B.vedoms.find((v) => v.id === item.v);
+    if (!statement || statement.given || statement.kind === "list") continue;
+    const viaAn = value === "i6" && statement.kind === "cust";
+    if (!viaAn || item.via !== "an") {
+      related.push({ base: B.objs.get(item.id), kind: "vitem", data: viaAn ? { ...fieldData(item), via: "an" } : null });
+    }
+  }
+}
+
+function statusChanges(rowBases, key, value) {
+  return rowBases.filter((base) => recVal(base.d, key) !== value).map((base) => ({
+    base, data: { ...fieldData(base.d), [recFields.get(key)]: value }
+  }));
+}
+
+function bulkRowsEditor(table) {
+  const records = tRows(table.d);
+  if (!records.length) {
+    openModal("Правка нескольких строк", "<p>В таблице пока нет строк.</p>", [["Назад", () => tableEditor(table)]]);
+    return;
+  }
+  editorForm("Правка нескольких строк", selectField("Поле", "field", [["igs", "ИГС"], ["ck", "Чек-лист"], ["dwg", "DWG"]], "igs") +
+    selectField("Новый статус", "status", [], "") +
+    inputField("Найти строки", "search", "", 'type="search"') +
+    '<div class="board-editor-actions"><button id="bulkSelectVisible" type="button">Отметить найденные</button> ' +
+    '<button id="bulkClear" type="button">Снять отметки</button><span id="bulkCount" role="status"></span></div>' +
+    records.map((record) => {
+      const label = [record.u, record.z, record.c, record.w, record.ns, record.na].filter(Boolean).join(" · ") || "Строка без названия";
+      return `<label class="check" data-bulk-row><input type="checkbox" name="row" value="${esc(record.id)}"> ${esc(label)}</label>`;
+    }).join(""),
+  async (values) => {
+    const ids = values.getAll("row"), key = values.get("field"), value = values.get("status");
+    if (!ids.length) throw new Error("Отметьте строки для правки");
+    if (ids.length > 100) throw new Error("За один раз можно изменить до 100 строк");
+    if (!value) throw new Error("Выберите новый статус");
+    const changes = statusChanges(ids.map((id) => rowBases.get(id)), key, value);
+    if (!changes.length) { editMessage("У отмеченных строк уже выбран этот статус"); return; }
+    if (key === "igs" && value === "i9") {
+      assemblyEditor(changes);
+      return;
+    }
+    const events = changes.map(({ base }) => ({ r: base.id, k: key, f: recVal(base.d, key), t: value }));
+    const related = changes.slice(1).map(({ base, data }) => changeFor("rec", base, data));
+    if (key === "igs") for (const { base, data } of changes) {
+      const start = events.length;
+      applyIgsTransition(base, data, value, events, related);
+      for (const event of events.slice(start)) event.r = base.id;
+    }
+    const [{ base, data }] = changes;
+    if (await saveObject(base, "rec", data, events, related)) closeModal();
+  });
+  const form = $("boardEditorForm");
+  const rowBases = new Map(records.map((record) => [record.id, B.objs.get(record.id)]));
+  const rows = [...form.querySelectorAll("[data-bulk-row]")];
+  const count = () => { $("bulkCount").textContent = "Отмечено: " + rows.filter((row) => row.firstElementChild.checked).length; };
+  const options = () => {
+    const select = form.elements.status;
+    select.replaceChildren(...statuses(TGROUP[form.elements.field.value]).map((st) => new Option(st.name, st.id)));
+  };
+  form.elements.field.onchange = options;
+  form.elements.search.oninput = () => {
+    const query = form.elements.search.value.trim().toLocaleLowerCase("ru");
+    for (const row of rows) row.hidden = !row.textContent.toLocaleLowerCase("ru").includes(query);
+  };
+  form.onchange = count;
+  $("bulkSelectVisible").onclick = () => { for (const row of rows) if (!row.hidden) row.firstElementChild.checked = true; count(); };
+  $("bulkClear").onclick = () => { for (const row of rows) row.firstElementChild.checked = false; count(); };
+  options();
+  count();
+}
+
+function assemblyEditor(changes) {
+  const today = editorToday();
+  const drafts = B.vedoms.filter((v) => !v.given && v.kind !== "list");
+  const existing = drafts.findLast((v) => v.made === today) || [...drafts].sort((a, b) => (b.made || "").localeCompare(a.made || ""))[0];
+  const eligible = changes.filter(({ data }) => !waitingForStatement(data));
+  const events = changes.map(({ base }) => ({ r: base.id, k: "igs", f: recVal(base.d, "igs"), t: "i9" }));
+  const run = async (create) => {
+    const ids = new Set(changes.map(({ base }) => base.id));
+    const currentItems = B.vitems.filter((item) => ids.has(item.r) && item.via === "an" &&
+      B.vedoms.some((v) => v.id === item.v && v.kind === "cust" && !v.given));
+    const related = changes.slice(1).map(({ base, data }) => changeFor("rec", base, data));
+    for (const item of currentItems) related.push(changeFor("vitem", B.objs.get(item.id), { ...fieldData(item), via: "" }));
+    if (eligible.length) {
+      const v = existing || (create ? { id: objectId(), ...editorPlacement(), kind: "cust", num: nextStatementNumber("cust"), made: today } : null);
+      if (v) {
+        const rows = eligible.map(({ data }) => data);
+        if (!existing) {
+          related.push(changeFor("vedom", null, v));
+          rows.push(...B.recs.filter((row) => !ids.has(row.id) && row.sid === "i9" && !waitingForStatement(row)));
+        } else {
+          related.push(changeFor("vedom", B.objs.get(v.id), fieldData(v)));
+        }
+        const order = Math.max(0, ...vItems(v).map((item) => Number(item.o) || 0));
+        rows.forEach((row, index) => related.push(changeFor("vitem", null, statementItem(v, row, order + index + 1))));
+      }
+    }
+    const [{ base, data }] = changes;
+    if (await saveObject(base, "rec", data, events, related)) closeModal();
+  };
+  if (existing || !eligible.length) { run(false); return; }
+  openModal("Сборка", "<p>Создать ведомость и добавить в неё схемы в «Сборке»?</p>" + editorFeedback, [
+    ["Отмена", closeModal], ["Только статус", () => run(false)], ["Создать ведомость", () => run(true), true]
+  ]);
+}
+
+$("statementsEditor").onclick = () => editorChoice("Ведомости", B.vedoms.map((v) => ({
+  label: [v.num, vKind(v)[0], vState(v)].filter(Boolean).join(" · "), open: () => statementEditor(B.objs.get(v.id))
+})), () => statementEditor(null));
+
+function statementEditor(base) {
+  const v = base?.d || { ...editorPlacement(), kind: "cust", made: editorToday() };
+  const fields = (base ? "" : selectField("Вид", "kind", Object.entries(VKIND).map(([key, value]) => [key, value[0]]), v.kind)) +
+    inputField("Номер", "num", v.num || "") + inputField("Кому", "to", v.to || "");
+  editorForm(base ? "Ведомость " + v.num : "Новая ведомость", fields, async (value) => {
+    const kind = base ? v.kind : value.get("kind");
+    const data = { ...fieldData(v), id: v.id || objectId(), kind, num: String(value.get("num")).trim() || nextStatementNumber(kind),
+      to: String(value.get("to")).trim() };
+    if (await saveObject(base, "vedom", data)) statementEditor(B.objs.get(data.id));
+  });
+  if (!base) return;
+  const actions = [["Схемы", () => statementRowsEditor(base)], ["Положение и размер", () => positionEditor(base)]];
+  if (!v.given && v.kind !== "list") actions.push(["Передать ведомость", () => transferStatement(base)]);
+  if (vAnswers(v)) actions.push(["Ответы", () => statementAnswers(base)]);
+  actions.push(["Показать на доске", () => { closeModal(); const box = vedomBox(v); fitRect(box.l, box.t, box.r, box.b); }]);
+  actions.push(["Удалить ведомость", () => {
+    const items = vItems(v);
+    const changes = items.map((i) => changeFor("vitem", B.objs.get(i.id), null));
+    const events = [];
+    restoreAssemblyRows(v, items, changes, events);
+    confirmEditorDelete("Удалить ведомость " + v.num + "?", base, changes, events);
+  }]);
+  editorActionButtons(actions);
+}
+
+function statementRowsEditor(base) {
+  const v = base.d;
+  if (v.given && v.kind !== "list") {
+    const list = vItems(v).map((item) => `<li>${esc([item.lt, item.lu, item.lz, item.lc, item.lw].filter(Boolean).join(" · "))}</li>`).join("");
+    openModal("Схемы ведомости " + v.num, "<ul>" + list + "</ul>", [["Назад", () => statementEditor(base)]]);
+    return;
+  }
+  const oldItems = new Map(vItems(v).map((item) => [item.r, item]));
+  const fields = B.recs.map((rec) => {
+    const t = B.objs.get(rec.t)?.d;
+    const label = [t ? fullTitle(t) : "", rec.u, rec.z, rec.c, rec.w, rec.ns].filter(Boolean).join(" · ");
+    return `<label class="check"><input type="checkbox" name="row" value="${esc(rec.id)}"${oldItems.has(rec.id) ? " checked" : ""}> ${esc(label || "Строка без названия")}</label>`;
+  }).join("") || "<p>Добавьте строки в таблицы ИД.</p>";
+  editorForm("Схемы ведомости " + v.num, fields, async (values) => {
+    const selected = new Set(values.getAll("row"));
+    const related = [], events = [];
+    let order = Math.max(0, ...vItems(v).map((item) => Number(item.o) || 0));
+    const removed = [...oldItems.values()].filter((item) => B.objs.has(item.r) && !selected.has(item.r));
+    for (const item of removed) related.push(changeFor("vitem", B.objs.get(item.id), null));
+    restoreAssemblyRows(v, removed, related, events);
+    for (const rec of B.recs) {
+      if (!selected.has(rec.id) || oldItems.has(rec.id)) continue;
+      if (v.kind !== "list" && waitingForStatement(rec, v.id)) throw new Error("Одна из схем уже ожидает ответа или числится в другой ведомости");
+      related.push(changeFor("vitem", null, statementItem(v, rec, ++order)));
+      if (v.kind !== "list" && ["i1","i5","i7","i8"].includes(rec.sid)) {
+        updateStatementRec(rec, { igs: "i9" }, v, "в сборке", related, events);
+      }
+    }
+    if (await saveObject(base, "vedom", fieldData(v), events, related)) statementEditor(B.objs.get(v.id));
+  });
+}
+
+function restoreAssemblyRows(v, items, changes, events) {
+  if (v.given || v.kind === "list") return;
+  for (const item of items) {
+    const rec = B.objs.get(item.r)?.d;
+    if (!rec || rec.sid !== "i9" || waitingForStatement(rec, v.id)) continue;
+    const previous = [...B.objs.values()].filter((object) => object.k === "event" && object.d.r === rec.id &&
+      object.d.k === "igs" && object.d.t === "i9").sort((a, b) => b.d.at - a.d.at)[0]?.d.f;
+    updateStatementRec(rec, { igs: previous && previous !== "i9" ? previous : "i1" }, v, "убрана из сборки", changes, events);
+  }
+}
+
+function updateStatementRec(rec, edits, vedom, note, changes, events) {
+  const data = fieldData(rec);
+  let changed = false;
+  for (const [key, value] of Object.entries(edits)) {
+    const old = recVal(rec, key);
+    if (old === value) continue;
+    data[recFields.get(key)] = value;
+    events.push({ r: rec.id, k: key, f: old, t: value, vn: vedom.num, n: note });
+    changed = true;
+  }
+  if (changed) changes.push(changeFor("rec", B.objs.get(rec.id), data));
+}
+
+function transferStatement(base) {
+  const v = base.d;
+  editorForm("Передать ведомость " + v.num, inputField("Дата передачи", "date", editorToday(), 'type="date" required'), async (values) => {
+    const date = values.get("date"), changes = [], events = [];
+    for (const item of vItems(v)) {
+      const rec = B.objs.get(item.r)?.d;
+      if (!rec || (v.kind === "cust" && item.via === "an")) continue;
+      const edits = v.kind === "an" ? { igs: "i6" } : v.kind === "cust" ? { igs: "i2", dcust: date } : { igs: "i3", dpto: date };
+      updateStatementRec(rec, edits, v, "передана ведомость", changes, events);
+      if (v.kind === "pto") changes.push(changeFor("vitem", B.objs.get(item.id), { ...fieldData(item), res: "ok", rd: date }));
+    }
+    if (await saveObject(base, "vedom", { ...fieldData(v), given: date }, events, changes)) statementEditor(B.objs.get(v.id));
+  });
+}
+
+function statementAnswers(base) {
+  const v = base.d;
+  const items = vItems(v);
+  const html = '<div class="board-editor-list">' + items.map((item, index) =>
+    `<button data-answer="${index}">${esc([item.lt, item.lz, item.lc, item.lw, resName(v, item.res || "", item)].filter(Boolean).join(" · "))}</button>`).join("") + "</div>";
+  openModal("Ответы по ведомости " + v.num, html, [["Назад", () => statementEditor(base)]]);
+  for (const button of $("mBody").querySelectorAll("[data-answer]")) button.onclick = () => answerEditor(base, items[Number(button.dataset.answer)]);
+}
+
+function answerEditor(statement, item) {
+  const v = statement.d, base = B.objs.get(item.id);
+  const an = v.kind === "an" || item.via === "an";
+  const options = [["", "Ждём ответа"], ["ok", an ? "Согласовано" : "Подписано"], ["fix", "Замечания"]];
+  if (an) options.push(["no", "Не согласовано"]);
+  editorForm("Ответ по схеме", selectField("Ответ", "status", options, item.res || "") +
+    inputField("Дата ответа", "date", item.rd || editorToday(), 'type="date" required'), async (values) => {
+    const res = values.get("status"), date = values.get("date"), edits = {}, changes = [], events = [];
+    const data = { ...fieldData(item), res, rd: res ? date : "" };
+    const rec = B.objs.get(item.r)?.d;
+    if (rec) {
+      edits.igs = res === "ok" ? (an ? "i2" : "i3") : res === "fix" ? "i8" : res === "no" ? "i7" : an ? "i6" : "i2";
+      const dateKey = an ? "dcust" : "dpto";
+      if (res === "ok") edits[dateKey] = date;
+      if (!res && item.res === "ok" && recVal(rec, dateKey) === item.rd) edits[dateKey] = "";
+      updateStatementRec(rec, edits, v, resName(v, res, item), changes, events);
+      if (an && v.kind === "cust" && res === "ok") Object.assign(data, { via: "", res: "", rd: "" });
+    }
+    changes.push(changeFor("vedom", statement, fieldData(v)));
+    if (await saveObject(base, "vitem", data, events, changes)) statementAnswers(B.objs.get(v.id));
+  });
+}
+
+function pdfAsset(name) { return API + "?asset=" + name; }
+const PDF_CHUNK = 1024 * 1024;
+const PDF_MAX_BYTES = 64 * PDF_CHUNK;
+
+async function uploadBoardFile(file, extension, session) {
+  if (!file.size || file.size > PDF_MAX_BYTES) throw new Error("Размер файла должен быть меньше 64 МБ");
+  const name = "web-" + B.board + "-" + objectId() + "." + extension;
+  const parts = Math.ceil(file.size / PDF_CHUNK);
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer()));
+  const sha = [...hash].map((value) => value.toString(16).padStart(2, "0")).join("");
+  for (let part = 0; part < parts; part++) {
+    const bytes = new Uint8Array(await file.slice(part * PDF_CHUNK, (part + 1) * PDF_CHUNK).arrayBuffer());
+    let binary = "";
+    for (let start = 0; start < bytes.length; start += 8192) binary += String.fromCharCode(...bytes.subarray(start, start + 8192));
+    const result = await api("web_img_put", { board: B.board, session, file: name, parts, part,
+      size: file.size, sha, data: btoa(binary) });
+    if (result.exists) break;
+  }
+  return name;
+}
+
+async function renderPdfPage(pdf, pageNumber) {
+  const page = await pdf.getPage(pageNumber);
+  const natural = page.getViewport({ scale: 1 });
+  const viewport = page.getViewport({ scale: 4096 / Math.max(natural.width, natural.height) });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.ceil(viewport.width);
+  canvas.height = Math.ceil(viewport.height);
+  try {
+    await page.render({ canvas, viewport, background: "#fff" }).promise;
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.94));
+    if (!blob) throw new Error("Не удалось подготовить страницу PDF");
+    return { blob, width: canvas.width, height: canvas.height };
+  } finally {
+    canvas.width = canvas.height = 0;
+    page.cleanup();
+  }
+}
+
+function pdfPages(selection, total) {
+  const result = new Set();
+  for (const token of (selection || "1-" + total).split(",")) {
+    const range = token.trim().match(/^(\d+)(?:\s*[-–]\s*(\d+))?$/);
+    if (!range) throw new Error("Укажите страницы, например 1, 3–5");
+    const first = Number(range[1]), last = Number(range[2] || range[1]);
+    if (first < 1 || last < first || last > total) throw new Error("Укажите страницы от 1 до " + total);
+    for (let page = first; page <= last; page++) {
+      result.add(page);
+      if (result.size > 30) throw new Error("За один раз можно добавить до 30 страниц. Укажите нужные страницы.");
+    }
+  }
+  return [...result].sort((a, b) => a - b);
+}
+
+async function importPdf(file, selection, tableBase) {
+  if (!file.size || file.size > PDF_MAX_BYTES) throw new Error("Выберите PDF размером до 64 МБ");
+  const session = B.session;
+  const pdfjs = await import(pdfAsset("pdf.min.mjs"));
+  pdfjs.GlobalWorkerOptions.workerSrc = pdfAsset("pdf.worker.min.mjs");
+  const load = pdfjs.getDocument({ data: await file.arrayBuffer(), cMapUrl: pdfAsset("cmaps/"), cMapPacked: true,
+    standardFontDataUrl: pdfAsset("standard_fonts/"), wasmUrl: pdfAsset("wasm/"), isEvalSupported: false, enableXfa: false });
+  try {
+    const pdf = await load.promise;
+    const pages = pdfPages(selection, pdf.numPages);
+    const items = [];
+    const prefix = file.name.replace(/\.pdf$/i, "").slice(0, 100);
+    const origin = editorPlacement();
+    let y = origin.y;
+    const original = tableBase ? await uploadBoardFile(file, "pdf", session) : "";
+    for (const [index, number] of pages.entries()) {
+      editMessage("Загружаю страницу " + (index + 1) + " из " + pages.length + "…");
+      const { blob, width, height } = await renderPdfPage(pdf, number);
+      const name = await uploadBoardFile(blob, "jpg", session);
+      if (tableBase) {
+        items.push({ id: objectId(), f: name, pw: width, ph: height, pdf: original, pg: number - 1, n: prefix + " · " + number });
+      } else {
+        const w = 900 * origin.scale, h = w * height / width;
+        items.push({ file: name, x: origin.x, y, w, h, pxW: width, pxH: height });
+        y += h + 24 * origin.scale;
+      }
+    }
+    if (session !== B.session) throw new Error("Войдите снова и повторите загрузку");
+    return tableBase ? await saveObject(tableBase, "table",
+      { ...fieldData(tableBase.d), sheets: [...sheetsOf(tableBase.d), ...items] }) :
+      await saveObject(null, "image", items[0], [], items.slice(1).map((item) => changeFor("image", null, item)));
+  } finally {
+    await load.destroy();
+  }
+}
+
+function pdfEditor(tableBase = null) {
+  const description = tableBase ? "Страницы станут листами плана таблицы." : "Страницы появятся на доске по порядку.";
+  editorForm("Загрузить PDF", "<p>" + description + "</p>" +
+    '<label>Файл PDF<input name="file" type="file" accept="application/pdf,.pdf" required></label>' +
+    inputField("Страницы", "pages", "", 'placeholder="Все страницы или, например, 1, 3–5"'),
+  async (values) => {
+    editMessage("Открываю PDF…");
+    try {
+      if (await importPdf(values.get("file"), String(values.get("pages")).trim(), tableBase)) closeModal();
+    } catch (error) {
+      if (error.name === "PasswordException") throw new Error("PDF защищён паролем. Выберите файл без пароля.");
+      throw error;
+    }
+  }, "Загрузить");
+}
+$("boardPdf").onclick = () => pdfEditor();
+
+function sheetEditor(base) {
+  const table = base.d;
+  const sheets = sheetsOf(table);
+  const current = curSheet(table);
+  const fields = sheets.length ? selectField("Лист", "sheet", sheets.map((sheet, index) => [sheet.id, sheetName(table, index)]), current?.id) +
+    inputField("Название листа", "name", current?.n || "") : "<p>У таблицы пока нет листов плана.</p>";
+  editorForm("Листы плана", fields, async (values) => {
+    const id = values.get("sheet");
+    if (!id) return;
+    const list = sheets.map((sheet) => sheet.id === id ? { ...sheet, n: String(values.get("name")).trim() } : sheet);
+    if (await saveObject(base, "table", { ...fieldData(table), sheets: list })) closeModal();
+  });
+  const actions = [["Добавить PDF", () => pdfEditor(base)], ["Добавить изображение", () => planImageEditor(base)]];
+  if (sheets.length) {
+    const selectedSheet = () => sheets.find((sheet) => sheet.id === $("boardEditorForm").elements.sheet.value);
+    $("boardEditorForm").elements.sheet.onchange = () => { $("boardEditorForm").elements.name.value = selectedSheet()?.n || ""; };
+    const show = () => {
+      TAB.set(table.id, sheets.indexOf(selectedSheet()));
+      table._tab = TAB.get(table.id);
+      table._lay = null;
+      const box = sheetBox(table);
+      if (box) fitRect(box.x, box.y, box.x + box.width, box.y + box.height);
+    };
+    actions.push(["Найти элементы", () => findPlanElements(base, selectedSheet())], ["Обвести захватку", () => {
+      show();
+      closeModal();
+      startZone(base, curSheet(table));
+    }], ["Показать лист", () => { show(); closeModal(); }], ["Правка захваток", () => zoneList(base, selectedSheet())],
+    ["Обрезать лист", () => cropSheetEditor(base, selectedSheet())],
+    ["Удалить лист", () => {
+      const sheet = selectedSheet();
+      const records = B.zones.filter((zone) => zone.s === sheet.id && zone.t === table.id);
+      const related = records.map((zone) => changeFor("zone", B.objs.get(zone.id), null));
+      openModal("Удалить лист и его разметку?", editorFeedback, [["Отмена", closeModal], ["Удалить", async () => {
+        if (await saveObject(base, "table", { ...fieldData(table), sheets: sheets.filter((item) => item.id !== sheet.id) }, [], related)) closeModal();
+      }, true]]);
+    }]);
+  }
+  editorActionButtons(actions);
+}
+
+function planImageEditor(base) {
+  editorForm("Изображение для плана", '<label>Файл JPEG или PNG<input name="file" type="file" accept="image/jpeg,image/png" required></label>',
+  async (values) => {
+    const file = values.get("file");
+    const extension = file.type === "image/png" ? "png" : file.type === "image/jpeg" ? "jpg" : "";
+    if (!extension || !file.size || file.size > PDF_MAX_BYTES) throw new Error("Выберите JPEG или PNG размером до 64 МБ");
+    const bitmap = await createImageBitmap(file);
+    const { width, height } = bitmap;
+    bitmap.close();
+    const f = await uploadBoardFile(file, extension, B.session);
+    const sheet = { id: objectId(), f, pw: width, ph: height, n: file.name.slice(0, 100) };
+    if (await saveObject(base, "table", { ...fieldData(base.d), sheets: [...sheetsOf(base.d), sheet] })) closeModal();
+  }, "Загрузить");
+}
+
+function cropSheetEditor(base, sheet) {
+  const rect = sheetCrop(sheet);
+  const fields = [["left", "Левый край, %"], ["top", "Верхний край, %"],
+    ["right", "Правый край, %"], ["bottom", "Нижний край, %"]];
+  const save = async (crop) => {
+    const sheets = sheetsOf(base.d).map((item) => item.id === sheet.id ? { ...item, crop } : item);
+    if (await saveObject(base, "table", { ...fieldData(base.d), sheets })) closeModal();
+  };
+  editorForm("Обрезать лист", fields.map(([key, label], index) =>
+    inputField(label, key, +(rect[index] * 100).toFixed(3), 'type="number" min="0" max="100" step="any" required')).join(""),
+  async (values) => {
+    const crop = fields.map(([key]) => Number(values.get(key)) / 100);
+    if (crop[2] - crop[0] < 0.001 || crop[3] - crop[1] < 0.001) throw new Error("Правая и нижняя границы должны идти после левой и верхней");
+    await save(crop);
+  });
+  editorActionButtons([["Восстановить весь лист", () => save([0, 0, 1, 1])]]);
+}
+
+function sheetBox(table) {
+  const plan = tLayout(table).plan, scale = table.scale || 1;
+  if (!plan) return null;
+  return { x: table.x + PF.PAD * scale, y: table.y + plan.sheetTop * scale, width: plan.sheetW * scale, height: plan.sheetH * scale };
+}
+
+let zoneCapture = null;
+const zoneControls = document.createElement("span");
+zoneControls.className = "board-editor-actions";
+zoneControls.hidden = true;
+$("tools").appendChild(zoneControls);
+for (const [label, run] of [["Назначить захватку", finishZone], ["Отмена контура", cancelZone]]) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.onclick = run;
+  zoneControls.appendChild(button);
+}
+
+function startZone(table, sheet, base = null) {
+  zoneCapture = { table, sheet, base, points: [] };
+  zoneControls.hidden = false;
+  cv.classList.add("edit");
+  editMessage("Отметьте на листе вершины границы, затем назначьте захватку.");
+}
+
+function cancelZone() {
+  if (!zoneCapture) return;
+  zoneCapture = null;
+  zoneControls.hidden = true;
+  selectTool(editTool);
+  redraw(true);
+}
+
+function addZonePoint(x, y) {
+  if (!zoneCapture) return;
+  const box = sheetBox(zoneCapture.table.d);
+  if (!box || x < box.x || y < box.y || x > box.x + box.width || y > box.y + box.height) return;
+  const [l, t, r, b] = sheetCrop(zoneCapture.sheet);
+  const fx = l + (x - box.x) / box.width * (r - l), fy = t + (y - box.y) / box.height * (b - t);
+  const points = zoneCapture.points;
+  if (points.length >= 800) return;
+  if (points.length && Math.hypot(points.at(-2) - fx, points.at(-1) - fy) < 0.00001) return;
+  points.push(fx, fy);
+  redraw(true);
+}
+
+function drawZoneDraft(table, sheet, X, Y, zoom) {
+  if (!zoneCapture || zoneCapture.table.id !== table.id || zoneCapture.sheet.id !== sheet.id) return;
+  const points = zoneCapture.points;
+  ctx.strokeStyle = C.accent;
+  ctx.fillStyle = C.accent;
+  ctx.lineWidth = 2 / zoom;
+  ctx.beginPath();
+  for (let i = 0; i < points.length; i += 2) {
+    if (i) ctx.lineTo(X(points[i]), Y(points[i + 1]));
+    else ctx.moveTo(X(points[i]), Y(points[i + 1]));
+  }
+  ctx.stroke();
+  for (let i = 0; i < points.length; i += 2) {
+    ctx.beginPath();
+    ctx.arc(X(points[i]), Y(points[i + 1]), 3 / zoom, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function finishZone() {
+  if (!zoneCapture) return;
+  const { table, sheet, base, points } = zoneCapture;
+  if (points.length < 6 || ringArea(points, 1) < 1e-8) { editMessage("Отметьте не менее трёх вершин с ненулевой площадью."); return; }
+  zoneEditor(table, sheet, base, points.slice());
+}
+
+function zoneList(table, sheet) {
+  const entries = B.zones.filter((zone) => zone.t === table.id && zone.s === sheet.id).map((zone) => ({
+    label: zahLabel(zone.u, zone.z) || "Без захватки", open: () => zoneEditor(table, sheet, B.objs.get(zone.id))
+  }));
+  if (!entries.length) { openModal("Захватки листа", "<p>Разметки пока нет.</p>", [["Назад", () => sheetEditor(table)]]); return; }
+  openModal("Захватки листа", '<div class="board-editor-list">' + entries.map((entry, index) =>
+    `<button data-zone="${index}">${esc(entry.label)}</button>`).join("") + "</div>", [["Назад", () => sheetEditor(table)]]);
+  for (const button of $("mBody").querySelectorAll("[data-zone]")) button.onclick = entries[Number(button.dataset.zone)].open;
+}
+
+function zoneEditor(table, sheet, base, points = null) {
+  const zone = base?.d || { t: table.id, s: sheet.id, pts: points, color: inkColor() };
+  const rows = tRows(table.d);
+  const suggestions = (field) => [...new Set(rows.map((row) => row[field]).filter(Boolean))]
+    .map((value) => `<option value="${esc(value)}"></option>`).join("");
+  const fields = inputField("Участок", "section", zone.u || "", 'list="zoneSections"') +
+    inputField("Захватка", "sectionNumber", zone.z || "", 'list="zoneNumbers" required') +
+    '<datalist id="zoneSections">' + suggestions("u") + '</datalist><datalist id="zoneNumbers">' + suggestions("z") + '</datalist>';
+  editorForm("Захватка на плане", fields, async (values) => {
+    const z = String(values.get("sectionNumber")).trim();
+    if (!z) throw new Error("Укажите номер или название захватки");
+    const u = String(values.get("section")).trim();
+    const data = { ...fieldData(zone), u, z };
+    if (table.d.zc === "own") data.color = assignedZoneColor(table.d, zone, u, z);
+    if (points) { data.pts = points; delete data.h; }
+    if (await saveObject(base, "zone", data, [], [changeFor("table", table, fieldData(table.d))])) {
+      cancelZone();
+      closeModal();
+    }
+  });
+  if (base && !points) editorActionButtons([["Перерисовать границу", () => {
+    TAB.set(table.id, sheetsOf(table.d).indexOf(sheet));
+    table.d._tab = TAB.get(table.id);
+    table.d._lay = null;
+    const box = sheetBox(table.d);
+    fitRect(box.x, box.y, box.x + box.width, box.y + box.height);
+    closeModal();
+    startZone(table, sheet, base);
+  }], ["Удалить захватку", () => confirmEditorDelete("Удалить границу захватки?", base)]]);
+}
+
+const planModes = [
+  ["0", "Несущие стены и пилоны"],
+  ["1", "Ненесущие стены"],
+  ["2", "Плита перекрытия"]
+];
+const layerRoles = { CUT: "контуры", HATCH: "штриховка", SLAB: "плита", ANNOT: "размеры, текст, оси",
+  HIDDEN: "невидимые линии", OPENING: "проёмы", OTHER: "прочее" };
+
+function planWorkerRequest(worker, payload, transfers = [], signal) {
+  return new Promise((resolve, reject) => {
+    let timeout;
+    const cleanup = () => {
+      clearTimeout(timeout);
+      worker.removeEventListener("message", message);
+      worker.removeEventListener("error", failed);
+      signal?.removeEventListener("abort", aborted);
+    };
+    const message = (event) => {
+      cleanup();
+      if (event.data.error) reject(new Error(event.data.error));
+      else resolve(event.data);
+    };
+    const failed = () => {
+      cleanup();
+      reject(new Error("Не удалось запустить распознавание линий PDF"));
+    };
+    const aborted = () => { cleanup(); reject(new Error("Поиск отменён")); };
+    if (signal?.aborted) { aborted(); return; }
+    signal?.addEventListener("abort", aborted, { once: true });
+    worker.addEventListener("message", message);
+    worker.addEventListener("error", failed);
+    timeout = setTimeout(() => {
+      cleanup();
+      worker.terminate();
+      reject(new Error("Поиск занял слишком много времени. Попробуйте обрезать лист до участка работ."));
+    }, 120000);
+    worker.postMessage(payload, transfers);
+  });
+}
+
+async function readPlanPdf(name, signal) {
+  const params = { board: B.board, key: B.key, file: name };
+  const first = await api("img_get", { ...params, part: 0 });
+  if (!Number.isInteger(first.size) || first.size < 1 || first.size > PDF_MAX_BYTES) throw new Error("Размер исходного PDF выходит за пределы 64 МБ");
+  const bytes = new Uint8Array(first.size);
+  let offset = 0;
+  for (let part = 0; part < first.parts; part++) {
+    if (signal?.aborted) throw new Error("Поиск отменён");
+    const chunk = b64(part === 0 ? first.data : (await api("img_get", { ...params, part })).data);
+    if (offset + chunk.length > bytes.length) throw new Error("PDF загрузился не полностью");
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  if (offset !== bytes.length) throw new Error("PDF загрузился не полностью");
+  return bytes.buffer;
+}
+
+function pickPlanSource(table, sheet) {
+  editorForm("Исходный PDF для поиска границ",
+    "<p>Выберите PDF и страницу того же чертежа. Изображение листа и его разметка сохранятся.</p>" +
+    '<label>Файл PDF<input type="file" name="pdf" accept="application/pdf,.pdf" required></label>' +
+    inputField("Номер страницы", "page", 1, 'type="number" min="1" step="1" required'),
+  async (values) => {
+    const file = values.get("pdf"), page = Number(values.get("page")) - 1;
+    if (!file.size || file.size > PDF_MAX_BYTES) throw new Error("Выберите PDF размером до 64 МБ");
+    const worker = new Worker(pdfAsset("plan-worker-bootstrap.js"));
+    try {
+      const bytes = await file.arrayBuffer();
+      const result = await planWorkerRequest(worker, { op: "load", bytes, page }, [bytes]);
+      if (!result.pathCount) throw new Error("На этой странице PDF нет векторных линий. Выберите исходный чертёж.");
+    } finally {
+      worker.terminate();
+    }
+    const pdf = await uploadBoardFile(file, "pdf", B.session);
+    const data = { ...fieldData(table.d), sheets: sheetsOf(table.d).map((item) =>
+      item.id === sheet.id ? { ...item, pdf, pg: page } : item) };
+    if (await saveObject(table, "table", data)) {
+      const current = B.objs.get(table.id);
+      findPlanElements(current, sheetsOf(current.d).find((item) => item.id === sheet.id));
+    }
+  });
+}
+
+async function findPlanElements(table, sheet) {
+  if (!sheet.pdf) { pickPlanSource(table, sheet); return; }
+  const controller = new AbortController();
+  openModal("Найти элементы", '<p id="planLoading">Читаю линии из исходного PDF…</p>', [["Отмена", () => {
+    controller.abort();
+    closeModal();
+  }]]);
+  const loading = $("planLoading");
+  let worker;
+  let keepWorker = false;
+  disposeModal = () => { controller.abort(); worker?.terminate(); };
+  const isCurrent = () => loading.isConnected && !$("modal").hidden && !controller.signal.aborted;
+  try {
+    const bytes = await readPlanPdf(sheet.pdf, controller.signal);
+    if (!isCurrent()) return;
+    worker = new Worker(pdfAsset("plan-worker-bootstrap.js"));
+    const loaded = await planWorkerRequest(worker, { op: "load", bytes, page: sheet.pg || 0 }, [bytes], controller.signal);
+    if (!isCurrent()) return;
+    if (!loaded.pathCount) {
+      openModal("В PDF нет векторных линий", "<p>Для поиска нужен исходный чертёж. На отсканированном листе можно обвести границы вручную.</p>",
+        [["Закрыть", closeModal], ["Выбрать PDF", () => pickPlanSource(table, sheet)]]);
+      return;
+    }
+    const preference = "viadesk-plan-layers-" + B.board;
+    const saved = JSON.parse(lsGet(preference) || "{}") || {};
+    const suggested = table.d.kind === "kj_slab" ? "2" : /ненесущ/i.test(table.d.title) ? "1" : "0";
+    const fields = selectField("Что искать", "mode", planModes, suggested) +
+      "<details><summary>Слои чертежа</summary>" + loaded.layers.map((layer, index) => {
+        const checked = Object.hasOwn(saved, layer.name) ? saved[layer.name] : layer.auto;
+        return `<label class="check"><input type="checkbox" name="layer" value="${index}"${checked ? " checked" : ""}> ${esc(layer.name || "Без слоя")} · ${esc(layerRoles[layer.role])}, ${layer.count}</label>`;
+      }).join("") + "</details>";
+    disposeModal = null;
+    editorForm("Найти элементы", fields, async (values) => {
+      const selected = new Set(values.getAll("layer").map(Number));
+      if (!selected.size) throw new Error("Выберите хотя бы один слой");
+      const layers = loaded.layers.filter((_, index) => selected.has(index)).map((layer) => layer.name);
+      lsSet(preference, JSON.stringify(Object.fromEntries(loaded.layers.map((layer, index) => [layer.name, selected.has(index)]))));
+      editMessage("Ищу контуры по линиям чертежа…");
+      const found = await planWorkerRequest(worker, { op: "find", mode: Number(values.get("mode")), crop: sheetCrop(sheet), layers }, [], controller.signal);
+      if (controller.signal.aborted) return;
+      if (!found.elements.length) { editMessage(found.message); return; }
+      confirmPlanElements(table, sheet, found);
+    }, "Найти");
+    keepWorker = true;
+    disposeModal = () => { controller.abort(); worker.terminate(); };
+  } catch (error) {
+    if (isCurrent()) loading.textContent = error.message;
+  } finally {
+    if (!keepWorker) worker?.terminate();
+  }
+}
+
+function insidePlanRing(points, x, y) {
+  let inside = false;
+  for (let i = 0, j = points.length - 2; i < points.length; j = i, i += 2) {
+    const ax = points[i], ay = points[i + 1], bx = points[j], by = points[j + 1];
+    if ((ay > y) !== (by > y) && x < ax + (bx - ax) * (y - ay) / (by - ay)) inside = !inside;
+  }
+  return inside;
+}
+
+function insidePlanZone(zone, x, y) {
+  return insidePlanRing(zone.pts, x, y) && !(zone.h || []).some((hole) => insidePlanRing(hole, x, y));
+}
+
+function confirmPlanElements(table, sheet, found) {
+  const existing = B.zones.filter((zone) => zone.t === table.id && zone.s === sheet.id);
+  const assigned = existing.filter((zone) => !isFree(zone));
+  const elements = found.elements.filter(({ outer }) => {
+    let x = 0, y = 0;
+    for (let i = 0; i < outer.length; i += 2) { x += outer[i]; y += outer[i + 1]; }
+    return !assigned.some((zone) => insidePlanZone(zone, x * 2 / outer.length, y * 2 / outer.length));
+  });
+  const replace = existing.filter(isFree);
+  if (!elements.length) { openModal("Разметка листа", "<p>Новых элементов нет. Найденные контуры уже размечены.</p>", [["Закрыть", closeModal]]); return; }
+  if (elements.length + replace.length >= 1000) {
+    editMessage("Слишком много контуров для одной правки. Обрежьте лист до участка работ.");
+    return;
+  }
+  const seams = [...(sheet.seams || [])];
+  for (const seam of found.seams) if (!seams.some((saved) => saved.every((x, index) => Math.abs(x - seam[index]) < 0.002))) seams.push(seam);
+  const sheets = sheetsOf(table.d).map((item) => item.id === sheet.id ? { ...item, seams } : item);
+  const related = replace.map((zone) => changeFor("zone", B.objs.get(zone.id), null));
+  for (const { outer, holes } of elements) related.push(changeFor("zone", null, {
+    t: table.id, s: sheet.id, u: "", z: "", color: FREE, e: 1, pts: outer, ...(holes.length ? { h: holes } : {})
+  }));
+  openModal("Применить разметку?", `<p>${esc(found.message)}. Добавится контуров: ${elements.length}.</p>
+    <p>Заменится неразмеченных элементов: ${replace.length}. Назначенные захватки сохранятся.</p>` + editorFeedback,
+  [["Отмена", closeModal], ["Применить", async () => {
+    if (!await saveObject(table, "table", { ...fieldData(table.d), sheets, zc: "own" }, [], related)) return;
+    const current = B.objs.get(table.id)?.d;
+    if (current) showPlanSheet(current, sheet);
+    closeModal();
+  }, true]]);
+}
+
+function showPlanSheet(table, sheet) {
+  const index = sheetsOf(table).findIndex((item) => item.id === sheet.id);
+  TAB.set(table.id, index);
+  table._tab = index;
+  table._lay = null;
+  const box = sheetBox(table);
+  if (box) fitRect(box.x, box.y, box.x + box.width, box.y + box.height);
+}
+
+function planZoneAt(table, x, y) {
+  const sheet = curSheet(table), box = sheetBox(table);
+  if (!sheet || !box || x < box.x || y < box.y || x > box.x + box.width || y > box.y + box.height) return null;
+  const [l, t, r, b] = sheetCrop(sheet);
+  const fx = l + (x - box.x) / box.width * (r - l), fy = t + (y - box.y) / box.height * (b - t);
+  const zone = B.zones.findLast((item) => item.t === table.id && item.s === sheet.id && insidePlanZone(item, fx, fy));
+  return zone && B.objs.get(zone.id);
+}
+
+const planColors = [0xff2979ff, 0xff2ea043, 0xffff9800, 0xff9c27b0, 0xff00acc1, 0xffe53935,
+  0xff7cb342, 0xff795548, 0xffe91e63, 0xff3f51b5, 0xffffc107, 0xff009688].map((color) => color | 0);
+
+function assignedZoneColor(table, zone, u, z) {
+  const key = zkey(u, z);
+  if (zone.z && zkey(zone.u, zone.z) === key && zone.color !== FREE) return zone.color;
+  const siblings = B.zones.filter((other) => other.id !== zone.id && other.t === table.id && !isFree(other));
+  const sibling = siblings.find((other) => zkey(other.u, other.z) === key);
+  if (sibling) return sibling.color;
+  const used = new Set(siblings.map((other) => other.color));
+  for (const color of planColors) if (!used.has(color)) return color;
+  for (let i = 0; i < 400; i++) {
+    // Разнести близкие по номеру захватки по разным секторам оттенков.
+    const hue = ((i * 137.508 + 17) % 360) / 60;
+    const value = i % 2 ? 0.62 : 0.88;
+    const chroma = value * (i % 3 === 2 ? 0.5 : 0.72);
+    const mid = chroma * (1 - Math.abs(hue % 2 - 1));
+    const rgb = [[chroma, mid, 0], [mid, chroma, 0], [0, chroma, mid], [0, mid, chroma], [mid, 0, chroma], [chroma, 0, mid]][Math.floor(hue)];
+    const color = rgb.reduce((argb, component) => (argb << 8) | Math.round((value - chroma + component) * 255), 255);
+    if (!used.has(color)) return color;
+  }
+  return inkColor();
+}

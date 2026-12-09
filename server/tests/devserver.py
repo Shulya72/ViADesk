@@ -291,7 +291,7 @@ def from_file(key, path, images_dir):
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, res):
-        body = res["body"].encode("utf-8")
+        body = base64.b64decode(res["body"]) if res.get("isBase64Encoded") else res["body"].encode("utf-8")
         self.send_response(res["statusCode"])
         for k, v in res.get("headers", {}).items():
             self.send_header(k, v)

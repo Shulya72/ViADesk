@@ -169,6 +169,13 @@ try:
         html = r.read().decode("utf-8", "replace")
         check(r.status == 200 and "text/html" in r.headers.get("Content-Type", "") and "<title>FreeWrite" in html,
               "сайт: адрес в браузере открывает страницу")
+    for asset in ("board-editor.js", "pdf.min.mjs", "pdf.worker.min.mjs", "plan-worker-bootstrap.js",
+                  "fflate.js", "kotlin-kotlin-stdlib.js", "plan-worker.js"):
+        with urllib.request.urlopen(URL + "?asset=" + asset, timeout=60) as r:
+            check(r.status == 200 and "javascript" in r.headers.get("Content-Type", "") and bool(r.read(32)),
+                  "сайт: загрузился " + asset)
+    web = ok("web_view", code=c["invite"])
+    check(web["board"] == board and web["key"] != key and web["view"], "ссылка на сайт открывает просмотр")
     code = ok("view_link", board=board, key=key)["code"]
     check(len(code) == 8 and code != c["invite"], "код «только смотреть» выдан")
     v = ok("view", code=code)

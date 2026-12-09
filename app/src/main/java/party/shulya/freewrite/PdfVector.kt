@@ -1,8 +1,6 @@
 package party.shulya.freewrite
 
-import java.io.ByteArrayOutputStream
-import java.io.File
-import java.util.zip.Inflater
+import kotlin.math.floor
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -31,8 +29,6 @@ object PdfVector {
 
     /** Лист: размер в пунктах (после поворота), пути, слои (имя → сколько путей). */
     class Page(val w: Float, val h: Float, val paths: List<Path>, val layers: Map<String, Int>, val count: Int)
-
-    fun read(file: File, index: Int): Page = read(file.readBytes(), index)
 
     fun read(bytes: ByteArray, index: Int): Page = Reader(bytes).page(index)
 
@@ -89,7 +85,7 @@ object PdfVector {
                 '<'.code -> {
                     if (p + 1 < d.size && d[p + 1].toInt() == '<'.code) { p += 2; return dict() }
                     p++
-                    val out = ByteArrayOutputStream()
+                    val out = PdfByteOutput()
                     var hi = -1
                     while (p < d.size && d[p].toInt() != '>'.code) {
                         val v = hex(d[p].toInt()); p++
@@ -112,7 +108,7 @@ object PdfVector {
                 p++
             }
             if (p == st) { p++; return Op("?") }
-            val s = String(d, st, p - st, Charsets.ISO_8859_1)
+            val s = pdfLatin1(d, st, p - st)
             val c0 = s[0]
             if (c0 == '+' || c0 == '-' || c0 == '.' || c0.isDigit()) s.toDoubleOrNull()?.let { return it }
             return Op(s)
@@ -127,7 +123,7 @@ object PdfVector {
 
         private fun literal(): ByteArray {
             p++ // (
-            val out = ByteArrayOutputStream()
+            val out = PdfByteOutput()
             var depth = 1
             while (p < d.size) {
                 val c = d[p].toInt() and 0xFF
@@ -186,10 +182,10 @@ object PdfVector {
         /** Значение с ссылками «N G R». */
         fun value(): Any? {
             val t = token()
-            if (t is Double && t == Math.floor(t) && t >= 0) {
+            if (t is Double && t == floor(t) && t >= 0) {
                 val save = p
                 val t2 = token()
-                if (t2 is Double && t2 == Math.floor(t2) && t2 >= 0) {
+                if (t2 is Double && t2 == floor(t2) && t2 >= 0) {
                     val save2 = p
                     val t3 = token()
                     if (t3 is Op && t3.s == "R") return Ref(t.toInt(), t2.toInt())
@@ -220,7 +216,7 @@ object PdfVector {
         }
 
         private fun readXref(): Boolean {
-            val tail = String(d, max(0, d.size - 2048), min(2048, d.size), Charsets.ISO_8859_1)
+            val tail = pdfLatin1(d, max(0, d.size - 2048), min(2048, d.size))
             val k = tail.lastIndexOf("startxref")
             if (k < 0) return false
             var pos = Lex(d, max(0, d.size - 2048) + k + 9).token() as? Double ?: return false
@@ -306,7 +302,7 @@ object PdfVector {
                         val ne = j
                         while (j >= 0 && d[j] in '0'.code.toByte()..'9'.code.toByte()) j--
                         if (j < ne && gs > ne) {
-                            val num = String(d, j + 1, ne - j, Charsets.ISO_8859_1).toIntOrNull()
+                            val num = pdfLatin1(d, j + 1, ne - j).toIntOrNull()
                             if (num != null) offsets[num] = j + 1
                         }
                     }
@@ -327,7 +323,7 @@ object PdfVector {
                 }
             }
             if (trailer["Root"] == null) {
-                val k = String(d, Charsets.ISO_8859_1).lastIndexOf("trailer")
+                val k = pdfLatin1(d).lastIndexOf("trailer")
                 if (k >= 0) (Lex(d, k + 7).value() as? Map<String, Any?>)?.let { trailer = it }
             }
             if (resolve(trailer["Root"]) !is Map<*, *>) {
@@ -364,11 +360,11 @@ object PdfVector {
         private fun endsStream(at: Int): Boolean {
             var i = at
             while (i < d.size && (d[i].toInt() == 10 || d[i].toInt() == 13 || d[i].toInt() == 32)) i++
-            return i + 9 <= d.size && String(d, i, 9, Charsets.ISO_8859_1) == "endstream"
+            return i + 9 <= d.size && pdfLatin1(d, i, 9) == "endstream"
         }
 
         private fun findEndStream(from: Int): Int {
-            val key = "endstream".toByteArray()
+            val key = "endstream".encodeToByteArray()
             var i = from
             while (i + key.size <= d.size) {
                 var ok = true
@@ -438,33 +434,13 @@ object PdfVector {
             for ((i, name) in filters.withIndex()) {
                 val parm = dictOf(if (parms is List<*>) parms.getOrNull(i) else parms)
                 data = when (name) {
-                    "FlateDecode", "Fl" -> predictor(inflate(data), parm)
+                    "FlateDecode", "Fl" -> predictor(inflatePdf(data), parm)
                     "ASCIIHexDecode", "AHx" -> asciiHex(data)
                     "ASCII85Decode", "A85" -> ascii85(data)
                     else -> return null
                 }
             }
             return data
-        }
-
-        private fun inflate(src: ByteArray): ByteArray {
-            fun run(nowrap: Boolean): ByteArray {
-                val inf = Inflater(nowrap)
-                inf.setInput(src)
-                val out = ByteArrayOutputStream(src.size * 4)
-                val buf = ByteArray(64 * 1024)
-                try {
-                    while (!inf.finished()) {
-                        val n = inf.inflate(buf)
-                        if (n > 0) out.write(buf, 0, n)
-                        else if (inf.needsInput() || inf.needsDictionary()) break
-                    }
-                } finally { inf.end() }
-                return out.toByteArray()
-            }
-            val a = runCatching { run(false) }.getOrNull()
-            if (a != null && a.isNotEmpty()) return a
-            return runCatching { run(true) }.getOrDefault(ByteArray(0))
         }
 
         private fun predictor(data: ByteArray, parm: Map<String, Any?>?): ByteArray {
@@ -475,13 +451,13 @@ object PdfVector {
             val cols = (parm?.get("Columns") as? Double)?.toInt() ?: 1
             val bpp = max(1, colors * bpc / 8)
             val row = (cols * colors * bpc + 7) / 8
-            val out = ByteArrayOutputStream(data.size)
+            val out = PdfByteOutput(data.size)
             val prev = ByteArray(row)
             val cur = ByteArray(row)
             var p = 0
             while (p + 1 + row <= data.size) {
                 val type = data[p].toInt() and 0xFF
-                System.arraycopy(data, p + 1, cur, 0, row)
+                data.copyInto(cur, 0, p + 1, p + 1 + row)
                 p += row + 1
                 for (i in 0 until row) {
                     val a = if (i >= bpp) cur[i - bpp].toInt() and 0xFF else 0
@@ -499,13 +475,13 @@ object PdfVector {
                     cur[i] = v.toByte()
                 }
                 out.write(cur)
-                System.arraycopy(cur, 0, prev, 0, row)
+                cur.copyInto(prev)
             }
             return out.toByteArray()
         }
 
         private fun asciiHex(src: ByteArray): ByteArray {
-            val out = ByteArrayOutputStream()
+            val out = PdfByteOutput()
             var hi = -1
             for (b in src) {
                 val c = b.toInt() and 0xFF
@@ -519,7 +495,7 @@ object PdfVector {
         }
 
         private fun ascii85(src: ByteArray): ByteArray {
-            val out = ByteArrayOutputStream()
+            val out = PdfByteOutput()
             val tuple = IntArray(5)
             var n = 0
             var i = 0
@@ -634,7 +610,7 @@ object PdfVector {
         fun content(contents: Any?, res: Map<String, Any?>?, ctm0: FloatArray, depth: Int) {
             val c = r.resolve(contents)
             val parts = when (c) { is List<*> -> c.mapNotNull { r.resolve(it) as? Stream }; is Stream -> listOf(c); else -> emptyList() }
-            val bytes = ByteArrayOutputStream()
+            val bytes = PdfByteOutput()
             for (s in parts) { r.decode(s)?.let { bytes.write(it) }; bytes.write(10) }
             exec(bytes.toByteArray(), res, ctm0, depth)
         }
@@ -800,9 +776,9 @@ object PdfVector {
 
     /** Текст PDF: UTF-16BE с меткой или однобайтный. */
     private fun text(b: ByteArray): String =
-        if (b.size >= 2 && b[0] == 0xFE.toByte() && b[1] == 0xFF.toByte()) String(b, 2, b.size - 2, Charsets.UTF_16BE)
-        else if (b.size >= 3 && b[0] == 0xEF.toByte() && b[1] == 0xBB.toByte() && b[2] == 0xBF.toByte()) String(b, 3, b.size - 3, Charsets.UTF_8)
-        else String(b, Charsets.ISO_8859_1)
+        if (b.size >= 2 && b[0] == 0xFE.toByte() && b[1] == 0xFF.toByte()) pdfUtf16Be(b, 2)
+        else if (b.size >= 3 && b[0] == 0xEF.toByte() && b[1] == 0xBB.toByte() && b[2] == 0xBF.toByte()) b.decodeToString(startIndex = 3)
+        else pdfLatin1(b)
 
     private class FloatArrayBuilder {
         private var a = FloatArray(16)

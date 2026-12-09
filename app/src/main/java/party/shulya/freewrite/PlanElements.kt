@@ -1,6 +1,9 @@
 package party.shulya.freewrite
 
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.hypot
@@ -132,7 +135,7 @@ object PlanElements {
             if (!nonBearing) sub.element(ras, page)?.let { out += it }
         }
         if (!nonBearing) {
-            return Found(out, emptyList(), if (out.isEmpty()) "Несущих стен не нашлось — проверьте слои («Слои…»)" else "Найдено: ${Ui.plural(out.size, "элемент", "элемента", "элементов")}")
+            return Found(out, emptyList(), if (out.isEmpty()) "Несущих стен не нашлось — проверьте слои («Слои…»)" else "Найдено элементов: ${out.size}")
         }
         // Ненесущие: все контуры слоя стен (и тонкие), минус несущие, со штриховкой внутри.
         val m2 = BooleanArray(w * h)
@@ -156,7 +159,7 @@ object PlanElements {
             }
             Sub(px, n, w, box).element(ras, page)?.let { out += it }
         }
-        return Found(out, emptyList(), if (out.isEmpty()) "Ненесущих стен не нашлось — проверьте слои («Слои…»)" else "Найдено: ${Ui.plural(out.size, "элемент", "элемента", "элементов")}")
+        return Found(out, emptyList(), if (out.isEmpty()) "Ненесущих стен не нашлось — проверьте слои («Слои…»)" else "Найдено элементов: ${out.size}")
     }
 
     // ---- плита
@@ -242,7 +245,7 @@ object PlanElements {
         val msg = when {
             out.isEmpty() -> "Контур плиты не найден — проверьте слои («Слои…»)"
             seams.isEmpty() -> "Плита найдена. Разделите её на захватки: «Шов» — провести поперёк"
-            else -> "Плита найдена и разделена по швам чертежа: ${Ui.plural(out.size, "часть", "части", "частей")}. Проверьте швы"
+            else -> "Плита разделена по швам. Частей: ${out.size}. Проверьте швы"
         }
         return Found(out, seams, msg)
     }
@@ -256,8 +259,8 @@ object PlanElements {
         mx /= n; my /= n
         var sxx = 0.0; var syy = 0.0; var sxy = 0.0
         for (i in 0 until n) { val dx = r[2 * i] - mx; val dy = r[2 * i + 1] - my; sxx += dx * dx; syy += dy * dy; sxy += dx * dy }
-        val ang = 0.5 * Math.atan2(2 * sxy, sxx - syy)
-        val ux = Math.cos(ang); val uy = Math.sin(ang)
+        val ang = 0.5 * atan2(2 * sxy, sxx - syy)
+        val ux = cos(ang); val uy = sin(ang)
         var lo = Double.MAX_VALUE; var hi = -Double.MAX_VALUE; var plo = Double.MAX_VALUE; var phi = -Double.MAX_VALUE
         val perp = DoubleArray(n)
         for (i in 0 until n) {
@@ -547,7 +550,7 @@ object PlanElements {
                     }
                 }
                 if (c < 2) continue
-                java.util.Arrays.sort(xs, 0, c)
+                xs.sort(0, c)
                 var q = 0
                 while (q + 1 < c) {
                     val xa = max(0, ceil(xs[q] - 0.5f).toInt()); val xb = min(w - 1, floor(xs[q + 1] - 0.5f).toInt())

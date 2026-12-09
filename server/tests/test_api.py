@@ -588,6 +588,30 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(name, history[0]["by"])
         self.assertEqual("прежде", json.loads(history[0]["d"])["text"])
 
+    def test_web_upload_requires_a_board_editor_session(self):
+        board = self.create()
+        guest = self.ok("web_view", code=board["invite"])
+        credentials = {"board": BOARD, "name": "Автор PDF", "password": "password-test"}
+        self.ok("web_enroll", **credentials, key=board["key"])
+        session = self.ok("web_login", **credentials)["session"]
+        content = b"%PDF-1.4"
+        name = f"web-{BOARD}-{'a' * 32}.pdf"
+        part = dict(board=BOARD, file=name, part=0, parts=1, size=len(content),
+                    data=base64.b64encode(content).decode("ascii"))
+        self.assertEqual(403, self.call("web_img_put", **part, session=guest["key"])[0])
+        wrong_board_name = "web-another-board-" + "a" * 32 + ".pdf"
+        self.assertEqual(400, self.call("web_img_put", **dict(part, file=wrong_board_name), session=session)[0])
+        self.ok("web_img_put", **part, session=session)
+        downloaded = self.ok("img_get", board=BOARD, key=guest["key"], file=name, part=0)
+        self.assertEqual(content, base64.b64decode(downloaded["data"]))
+
+    def test_editor_assets_only_serve_expected_paths(self):
+        response = main.handler({"httpMethod": "GET", "queryStringParameters": {"asset": "board-editor.js"}}, Ctx())
+        self.assertEqual(200, response["statusCode"])
+        self.assertIn(b"assemblyEditor", base64.b64decode(response["body"]))
+        response = main.handler({"httpMethod": "GET", "queryStringParameters": {"asset": "cmaps/../index.py"}}, Ctx())
+        self.assertEqual(404, response["statusCode"])
+
     def test_web_view_never_receives_write_key(self):
         c = self.create()
         guest = self.ok("web_view", code=c["invite"])
