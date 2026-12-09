@@ -1,5 +1,6 @@
 package party.shulya.freewrite
 
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -110,7 +111,7 @@ object MagicFill {
         val ww = wx1 - wx0; val wh = wy1 - wy0
         val solid = solid0 ?: run {
             val m = BooleanArray(ww * wh)
-            for (yy in 0 until wh) System.arraycopy(ink, (wy0 + yy) * w + wx0, m, yy * ww, ww)
+            for (yy in 0 until wh) ink.copyInto(m, yy * ww, (wy0 + yy) * w + wx0, (wy0 + yy) * w + wx0 + ww)
             solidMask(m, ww, wh)
         }
         val start = nearest(ww, wh, x - wx0, y - wy0, 4) { solid[it] } ?: return null
@@ -147,7 +148,7 @@ object MagicFill {
         val r = min(w - 1, box[2] + 1); val b = min(h - 1, box[3] + 1)
         val sw = r - l + 1; val sh = b - t + 1
         val sub = BooleanArray(sw * sh)
-        for (yy in 0 until sh) System.arraycopy(m, (t + yy) * w + l, sub, yy * sw, sw)
+        for (yy in 0 until sh) m.copyInto(sub, yy * sw, (t + yy) * w + l, (t + yy) * w + l + sw)
         val c = contour(sub, sw, sh) ?: return null
         for (k in c.indices step 2) { c[k] += l.toFloat(); c[k + 1] += t.toFloat() }
         return c
@@ -377,7 +378,7 @@ object MagicFill {
     fun ellipse(l: Float, t: Float, r: Float, b: Float, n: Int = 48): FloatArray {
         val cx = (l + r) / 2f; val cy = (t + b) / 2f; val rx = abs(r - l) / 2f; val ry = abs(b - t) / 2f
         return FloatArray(n * 2) { k ->
-            val a = (k / 2) * 2.0 * Math.PI / n
+            val a = (k / 2) * 2.0 * PI / n
             if (k % 2 == 0) (cx + rx * kotlin.math.cos(a)).toFloat() else (cy + ry * kotlin.math.sin(a)).toFloat()
         }
     }

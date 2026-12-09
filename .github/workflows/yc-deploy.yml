@@ -12,6 +12,11 @@ on:
       - main
     paths:
       - 'server/**'
+      - 'app/src/main/java/party/shulya/freewrite/MagicFill.kt'
+      - 'app/src/main/java/party/shulya/freewrite/PdfVector.kt'
+      - 'app/src/main/java/party/shulya/freewrite/PlanElements.kt'
+      - 'gradle/wrapper/**'
+      - 'gradlew'
       - '.github/workflows/yc-deploy.yml'
 
 permissions:
@@ -54,10 +59,31 @@ jobs:
           YC_FOLDER_ID: ${{ secrets.YC_FOLDER_ID }}
         run: bash server/deploy/ensure.sh
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Install web PDF renderer
+        run: npm --prefix server ci --omit=optional --ignore-scripts --no-audit --no-fund
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Compile shared plan geometry for the browser
+        run: ./gradlew --no-daemon -p server/plan-engine compileProductionExecutableKotlinJs
+
+      - name: Check browser plan recognition
+        run: node --test server/tests/plan-worker.test.cjs
+
       - name: New function version
         run: |
           cd server
-          zip -q ../server.zip index.py fw_store.py fw_journal.py fw_blob.py fw_errors.py requirements.txt viewer.html
+          zip -q ../server.zip index.py fw_store.py fw_journal.py fw_blob.py fw_errors.py requirements.txt viewer.html board-editor.js plan-worker-bootstrap.js
+          zip -qr ../server.zip node_modules/pdfjs-dist/{LICENSE,cmaps,standard_fonts,wasm,build/pdf.min.mjs,build/pdf.worker.min.mjs}
+          zip -q ../server.zip node_modules/fflate/{LICENSE,umd/index.js}
+          zip -q ../server.zip plan-engine/build/compileSync/js/main/productionExecutable/kotlin/{kotlin-kotlin-stdlib,plan-worker}.js
           cd ..
           LOGOPT=""
           [ "${LOGGING:-1}" = "1" ] || LOGOPT="--no-logging"

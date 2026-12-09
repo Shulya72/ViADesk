@@ -402,6 +402,17 @@ def op_web_history(req, ctx):
     return op_history(dict(req, key=board["secret"]), ctx)
 
 
+def op_web_img_put(req, ctx):
+    board, _ = _web_editor(req)
+    name = _str(req, "file", FILE_RE, limit=120)
+    prefix = "web-" + board["board_id"] + "-"
+    if not re.fullmatch(re.escape(prefix) + r"[0-9a-f]{32}\.(?:jpg|png|pdf)", name):
+        raise ApiError(400, "bad_file", "Неверное имя файла веб-загрузки")
+    if _int(req, "part", 0, MAX_PARTS - 1) and name in store().images([name]):
+        return {"ok": True, "exists": True}
+    return op_img_put(dict(req, key=board["secret"]), ctx)
+
+
 def _changes(req, check_base=False) -> list:
     items = req.get("changes")
     if not isinstance(items, list) or len(items) > MAX_CHANGES:
@@ -641,6 +652,7 @@ OPS = {
     "web_login": op_web_login,
     "web_push": op_web_push,
     "web_history": op_web_history,
+    "web_img_put": op_web_img_put,
     "history": op_history,
     "tpl_list": op_tpl_list,
     "tpl_put": op_tpl_put,
@@ -664,9 +676,41 @@ def _page() -> dict:
     }
 
 
+def _web_asset(name):
+    root = os.path.dirname(os.path.abspath(__file__))
+    if name in ("board-editor.js", "plan-worker-bootstrap.js"):
+        path, content_type = os.path.join(root, name), "text/javascript"
+    elif name == "fflate.js":
+        path, content_type = os.path.join(root, "node_modules", "fflate", "umd", "index.js"), "text/javascript"
+    elif name in ("plan-worker.js", "kotlin-kotlin-stdlib.js"):
+        path = os.path.join(root, "plan-engine", "build", "compileSync", "js", "main", "productionExecutable", "kotlin", name)
+        content_type = "text/javascript"
+    else:
+        pdf = os.path.join(root, "node_modules", "pdfjs-dist")
+        if name in ("pdf.min.mjs", "pdf.worker.min.mjs"):
+            path, content_type = os.path.join(pdf, "build", name), "text/javascript"
+        elif re.fullmatch(r"(?:cmaps|standard_fonts|wasm)/[A-Za-z0-9_.-]+\.(?:bcmap|pfb|ttf|wasm|js)", name):
+            path, content_type = os.path.join(pdf, name), "application/octet-stream"
+            if name.endswith(".wasm"):
+                content_type = "application/wasm"
+        else:
+            raise ApiError(404, "no_asset", "Файл не найден")
+    try:
+        with open(path, "rb") as file:
+            body = file.read()
+    except FileNotFoundError:
+        raise ApiError(404, "no_asset", "Файл не найден") from None
+    return {"statusCode": 200, "headers": {"Content-Type": content_type, "Cache-Control": "no-cache",
+            "X-Content-Type-Options": "nosniff"}, "body": base64.b64encode(body).decode("ascii"), "isBase64Encoded": True}
+
+
 def handler(event, context):
     op = "?"
     try:
+        if isinstance(event, dict) and event.get("httpMethod") == "GET":
+            asset = (event.get("queryStringParameters") or {}).get("asset")
+            if isinstance(asset, str):
+                return _web_asset(asset)
         req = _parse(event)
         op = req.get("op") if isinstance(req.get("op"), str) else "?"
         if op == "page" and isinstance(event, dict) and event.get("httpMethod") == "GET":

@@ -48,6 +48,13 @@
   #tools [aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
   .login-fields label { display: block; margin-bottom: 10px; }
   .login-fields input { display: block; width: 100%; padding: 8px; font: inherit; }
+  .board-editor-form { display: grid; gap: 8px; }
+  .board-editor-form label { display: grid; gap: 3px; }
+  .board-editor-form input, .board-editor-form select { max-width: 100%; min-width: 0; font: inherit; padding: 6px; }
+  .board-editor-form input[type="checkbox"] { width: auto; }
+  .board-editor-form label.check { display: flex; align-items: center; gap: 8px; }
+  .board-editor-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .board-editor-list { display: grid; gap: 6px; }
   #objectText { display: block; width: 100%; min-height: 6em; padding: 8px; font: inherit; margin-bottom: 8px; }
   #progress { position: absolute; left: 12px; bottom: 12px; background: var(--paper); border: 1px solid var(--rule); border-radius: 8px;
     padding: 4px 9px; font-size: 13px; color: var(--ink2); }
@@ -119,6 +126,9 @@
     <button data-tool="pen" aria-pressed="false">Перо</button>
     <button data-tool="marker" aria-pressed="false">Маркер</button>
     <button data-tool="erase" aria-pressed="false">Ластик</button>
+    <button id="tablesEditor">Таблицы и планы</button>
+    <button id="statementsEditor">Ведомости</button>
+    <button id="boardPdf">Загрузить PDF</button>
     <input id="inkColor" type="color" value="#16223a" aria-label="Цвет инструмента">
     <span id="editState" role="status"></span>
   </div>
@@ -771,6 +781,7 @@ function drawPlan(t, L, x0, y0, w, k, z) {
       for (let q = 1; q < n; q++) { const d = q * len / n, s = q % 2 ? amp : -amp; ctx.lineTo(ax + ux * d - uy * s, ay + uy * d + ux * s); }
       ctx.lineTo(bx, by); ctx.strokeStyle = "#d62828"; ctx.lineWidth = 1.6 / z; ctx.stroke();
     }
+    drawZoneDraft(t, sh, X, Y, z);
     ctx.restore();
   }
   const ly = sy + shh + (PF.PAD + PF.LEG / 2) * k, cy = ly + 12.5 * k * 0.36;
@@ -1748,13 +1759,20 @@ async function copy(text) {
 }
 function toast(text) { progress(text); setTimeout(showImgProgress, 2500); }
 
+let disposeModal = null;
+function clearModalResources() {
+  const cleanup = disposeModal;
+  disposeModal = null;
+  if (cleanup) cleanup();
+}
 function openModal(title, html, buttons) {
+  clearModalResources();
   $("mTitle").textContent = title; $("mBody").innerHTML = html;
   const box = $("mButtons"); box.innerHTML = "";
   for (const [label, fn, primary] of buttons) { const b = document.createElement("button"); b.textContent = label; if (primary) b.className = "primary"; b.onclick = fn; box.appendChild(b); }
   $("modal").hidden = false;
 }
-function closeModal() { $("modal").hidden = true; }
+function closeModal() { $("modal").hidden = true; clearModalResources(); }
 $("modal").addEventListener("click", (e) => { if (e.target === $("modal")) closeModal(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
 
@@ -1828,12 +1846,12 @@ async function saveObject(base, kind, data, events = [], related = []) {
       editMessage("Предмет уже изменён. Откройте его заново.");
       return false;
     }
-    const id = base?.id || objectId();
+    const id = base?.id || data?.id || objectId();
     const timestamp = Math.max(Date.now(), ...targets.map((target) => Number(target.base?.rev.slice(0, 13) || 0) + 1));
     const prefix = String(timestamp).padStart(13, "0");
-    for (const event of events) targets.push({ kind: "event", data: { ...event, r: id, at: Date.now() } });
+    for (const event of events) targets.push({ kind: "event", data: { r: id, ...event, at: Date.now() } });
     const changes = targets.map((target, index) => {
-      const targetId = index === 0 ? id : target.base?.id || objectId();
+      const targetId = index === 0 ? id : target.base?.id || target.data?.id || objectId();
       const rev = prefix + "." + String(index).padStart(4, "0") + "." + webDevice;
       return { id: targetId, rev, base: target.base?.rev || "", k: target.kind,
         ...(target.data ? { d: JSON.stringify({ ...target.data, id: targetId }) } : { x: 1 }) };
@@ -1984,30 +2002,8 @@ function cellEditor({ base, column }) {
       const events = isSt(key) || isDate(key) || isVolK(key) ? [{ k: key, f: oldValue, t: value }] : [];
       const related = [];
       if (key === "igs") {
-        if (value === "i9") {
-          editMessage("Добавьте схему в сборку в приложении ViaDesk");
-          return;
-        }
-        const dateKey = value === "i2" ? "dcust" : value === "i3" ? "dpto" : null;
-        if (dateKey) {
-          const previous = recVal(base.d, dateKey);
-          const today = new Date().toLocaleDateString("sv-SE");
-          const leftStatus = [...B.objs.values()].some((item) => item.k === "event" && item.d.r === base.id &&
-            item.d.k === "igs" && item.d.f === value && new Date(item.d.at).toLocaleDateString("sv-SE") > previous);
-          if (previous !== today && (!previous || leftStatus)) {
-            data[recFields.get(dateKey)] = today;
-            events.push({ k: dateKey, f: previous, t: today, n: "статус в таблице" });
-          }
-        }
-        for (const item of B.vitems) {
-          if (item.r !== base.id) continue;
-          const statement = B.vedoms.find((v) => v.id === item.v);
-          if (!statement || statement.given || statement.kind === "list") continue;
-          const viaAn = value === "i6" && statement.kind === "cust";
-          if (!viaAn || item.via !== "an") {
-            related.push({ base: B.objs.get(item.id), kind: "vitem", data: viaAn ? { ...fieldData(item), via: "an" } : null });
-          }
-        }
+        if (value === "i9") { assemblyEditor([{ base, data }]); return; }
+        applyIgsTransition(base, data, value, events, related);
       }
       if (await saveObject(base, "rec", data, events, related)) closeModal();
     }, true]
@@ -2019,17 +2015,17 @@ function cellEditor({ base, column }) {
 }
 
 function beginEditPointer(e) {
-  if (!B.edit || editTool === "pan" || pointers.size || e.button !== 0) return false;
+  if (!B.edit || (editTool === "pan" && !zoneCapture) || pointers.size || e.button !== 0) return false;
   if (editGesture || (savingEdit && editTool !== "pen" && editTool !== "marker")) return true;
   const [x, y] = editPoint(e);
-  editGesture = { pointer: e.pointerId, tool: editTool, x, y, z: cam.z };
+  editGesture = { pointer: e.pointerId, tool: zoneCapture ? "zone" : editTool, x, y, z: cam.z };
   cv.setPointerCapture(e.pointerId);
-  if (editTool === "pen" || editTool === "marker") {
+  if (editGesture.tool === "pen" || editGesture.tool === "marker") {
     const marker = editTool === "marker";
     inkGesture = { data: { kind: editTool, color: inkColor(), w: marker ? 16 : 3, pts: [x, y, 0.5] } };
     redraw(true);
   }
-  if (editTool === "select") editGesture.base = hitObject(x, y, false);
+  if (editGesture.tool === "select") editGesture.base = hitObject(x, y, false);
   return true;
 }
 
@@ -2057,6 +2053,8 @@ function endEditPointer(e) {
   if (ink) {
     strokeQueue.push(ink.data);
     flushStrokes();
+  } else if (gesture.tool === "zone") {
+    addZonePoint(x, y);
   } else if (gesture.tool === "text") {
     objectEditor(null, x, y);
   } else if (gesture.tool === "select" && gesture.base) {
@@ -2072,6 +2070,7 @@ function endEditPointer(e) {
   } else if (gesture.tool === "select" && Math.hypot(x - gesture.x, y - gesture.y) * gesture.z < 4) {
     const cell = tableCellAt(x, y);
     if (cell?.base) cellEditor(cell);
+    else editBoardObjectAt(x, y);
   } else if (gesture.tool === "erase") {
     const base = hitObject(x, y, true);
     if (base) openModal("Удалить предмет?", '<div id="objectFeedback" role="status"></div>', [
@@ -2091,6 +2090,7 @@ function setEditor(auth) {
   $("tools").hidden = $("journalBtn").hidden = !auth;
   $("editLogin").textContent = auth ? "Выйти из аккаунта" : "Войти для правки";
   if (!auth) {
+    cancelZone();
     strokeQueue.length = 0;
     editGesture = inkGesture = null;
     selectTool("pan");
@@ -2205,7 +2205,7 @@ async function start(sess) {
   startPolling();
 }
 
-(async function boot() {
+window.addEventListener("DOMContentLoaded", async function boot() {
   const q = new URLSearchParams(location.search);
   const v = q.get("v") || location.hash.replace("#", "");
   lsSet("fw-viewer", null);
@@ -2217,7 +2217,8 @@ async function start(sess) {
   if (saved) {
     try { await start(JSON.parse(saved)); return; } catch (e) { $("login").hidden = false; $("app").hidden = true; $("loginErr").textContent = e.message; }
   }
-})();
+});
 </script>
+<script src="?asset=board-editor.js"></script>
 </body>
 </html>

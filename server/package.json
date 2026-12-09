@@ -1,0 +1,8 @@
+{
+  "name": "viadesk-web",
+  "private": true,
+  "dependencies": {
+    "fflate": "0.8.2",
+    "pdfjs-dist": "5.4.624"
+  }
+}

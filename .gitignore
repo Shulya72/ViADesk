@@ -13,3 +13,4 @@ captures/
 __pycache__/
 *.pyc
 .kotlin/
+server/node_modules/
