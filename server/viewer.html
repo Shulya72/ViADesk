@@ -77,6 +77,36 @@
   .modal { position: fixed; inset: 0; background: rgba(22, 34, 58, .35); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 10; }
   .modal .card { max-width: 760px; max-height: calc(100% - 32px); display: flex; flex-direction: column; }
   .modal .body { overflow: auto; margin: 8px 0 12px; }
+  .row-editor { background: rgba(0, 0, 0, .32); }
+  .row-editor .card { max-width: 500px; padding: 22px 20px 10px; background: #fbfcfd; color: #0a2133; border-radius: 18px; }
+  .row-editor .card h1 { font-size: 20px; font-weight: 500; }
+  .row-editor .board-editor-form { gap: 4px; }
+  .row-editor .board-editor-form label, .row-editor legend { font-size: 13px; font-weight: 700; color: #8097a5; }
+  .row-editor .board-editor-form label { display: grid; gap: 2px; margin-top: 8px; }
+  .row-editor fieldset { border: 0; margin: 8px 0 4px; padding: 0; min-width: 0; }
+  .row-editor legend { padding: 0; margin-bottom: 4px; }
+  .row-editor .board-editor-form input[type="text"], .row-editor input:not([type]) {
+    width: 100%; border: 0; border-bottom: 1px solid #8097a5; border-radius: 0;
+    background: transparent; padding: 7px 4px; color: #222; font-size: 18px; font-weight: 400;
+  }
+  .row-editor input:focus { outline: 0; border-bottom: 2px solid #087f73; }
+  .row-editor .row-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+  .row-editor .row-chips:empty, .row-editor #objectFeedback:empty { display: none; }
+  .row-editor .row-chips button, .row-editor .row-date {
+    border: 0; border-radius: 999px; background: #eef3f6; color: #0a2133;
+    padding: 6px 12px; font-size: 14px;
+  }
+  .row-editor .row-chips button[aria-pressed="true"] { background: #087f73; color: #fff; }
+  .row-editor .row-quick button { background: #dbf5f1; color: #087f73; font-size: 13px; font-weight: 400; }
+  .row-editor .row-date { position: relative; justify-self: start; min-width: 78px; }
+  .row-editor .row-date input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+  .row-editor .row-date input::-webkit-calendar-picker-indicator { position: absolute; inset: 0; width: auto; height: auto; cursor: pointer; }
+  .row-editor .row-date:focus-within { outline: 2px solid #087f73; }
+  .row-editor #mButtons { flex-wrap: wrap; gap: 2px; }
+  .row-editor #mButtons button { border: 0; background: transparent; color: #087f73; border-radius: 8px; padding: 10px 9px; }
+  .row-editor #mButtons button:first-child { margin-right: auto; }
+  .row-editor #mButtons button:hover { background: #dbf5f1; }
+
   .sec { border: 1px solid var(--rule); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; cursor: pointer; }
   .sec:hover { border-color: var(--ink2); }
   .sec b { font-size: 16px; }
@@ -352,8 +382,8 @@ const TGROUP = { igs: "id", ck: "ck", dwg: "dwg" };
 // Виды таблиц (0.24, как TableKinds в приложении): «Объём по схеме» делится на части. Вид не записан — таблица до 0.24,
 // считается «Вертикальными элементами»; "custom" — пустая таблица с одним объёмом.
 const KINDS = {
-  kj_vert: { section: "КЖ", name: "Вертикальные элементы", parts: [["w", "Стены"], ["c", "Колонны"]], hidden: ["con"] },
-  kj_slab: { section: "КЖ", name: "Плиты перекрытия", parts: [["p", "Плита"], ["b", "Балки"]], hidden: ["con"] },
+  kj_vert: { section: "КЖ", name: "Вертикальные элементы", parts: [["w", "Стены"], ["c", "Колонны"]], works: ["Опалубка", "Бетон"], hidden: ["con"] },
+  kj_slab: { section: "КЖ", name: "Плиты перекрытия", parts: [["p", "Плита"], ["b", "Балки"]], works: ["Опалубка", "Бетон"], hidden: ["con"] },
 };
 const ALL_PARTS = Object.values(KINDS).flatMap((k) => k.parts);
 // Свои таблицы (0.30.1, «Редактор таблиц»): вид «u:…» лежит в самой таблице — kd: { n, s, p: [[ключ, часть]…], w: [работы] }.
@@ -552,6 +582,12 @@ function rowOrder(t) {
 }
 function tRows(t) { return B.recs.filter((r) => r.t === t.id).sort(rowOrder(t)); }
 function plural(n, one, few, many) { const m10 = n % 10, m100 = n % 100; return n + " " + (m10 === 1 && m100 !== 11 ? one : m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) ? few : many); }
+function nextRowTitle(cols) {
+  const address = cols.find((col) => col.k === "zah") || cols.find((col) => col.k === "uch");
+  if (!address) return "";
+  return address.n ? "Ещё: " + address.n : address.k === "zah" ? "Следующая захватка" : "Следующий участок";
+}
+
 function tLayout(t) {
   if (t._lay) return t._lay;
   const rows = tRows(t), cols = tCols(t);
@@ -588,8 +624,12 @@ function tLayout(t) {
   const sheets = sheetsOf(t);
   for (const z of zonesOf(t)) if (!isFree(z)) swatch.set(zkey(z.u, z.z), zoneColor(t, z));
   const missing = vol ? vol.reduce((s, v) => s + v.missing, 0) : 0;
+  const nextTitle = nextRowTitle(cols);
+  const nextLabel = nextTitle ? "+ " + nextTitle[0].toLowerCase() + nextTitle.slice(1) : "";
+  const addSplit = TF.P * 3 + tw("+ строка", TF.FONT, true);
+  const planAddW = sheets.length ? 0 : TF.P * 2 + tw("+ план", TF.FONT, true);
   const need = Math.max(TF.P * 2 + tw(t.title || "Без шифра", TF.TF, true) + (prefix ? measure(prefix + " ·", 14, false) + 8 : 0) + (chip ? tw(chip, 12, true) + 32 : 0) + 24 + tw(info, 12, false) + TF.P,
-    TF.P * 3 + tw("+ строка", TF.FONT, true) + tw("+ следующая захватка", TF.FONT, true) + TF.P * 2, vol ? 1000 : 0, sheets.length ? PF.MINW : 0);
+    addSplit + (nextLabel ? tw(nextLabel, TF.FONT, true) + 2 * TF.P : 0) + planAddW, vol ? 1000 : 0, sheets.length ? PF.MINW : 0);
   if (need > total) { if (widths.length) widths[widths.length - 1] += need - total; total = need; }
   const colX = [0]; for (const w of widths) colX.push(colX[colX.length - 1] + w);
   const volTop = TF.T + headH + Math.max(1, rows.length) * TF.R;
@@ -603,7 +643,7 @@ function tLayout(t) {
     plan = { top: h, tabsH, tabX, sheetTop: h + PF.HEAD + tabsH, sheetW, sheetH, legend: planLegend(t) };
     h += PF.HEAD + tabsH + sheetH + PF.PAD + PF.LEG;
   }
-  t._lay = { rows, cols, colX, w: total, h, info, prefix, vol, volTop, volH, missing, swatch, plan, hasPlan: !!sheets.length, headH, chip, vparts };
+  t._lay = { rows, cols, colX, w: total, h, info, prefix, vol, volTop, volH, missing, swatch, plan, hasPlan: !!sheets.length, headH, chip, vparts, addSplit, nextLabel, planSplit: total - planAddW };
   return t._lay;
 }
 function tableBox(t) { const l = tLayout(t), k = t.scale || 1; return { l: t.x, t: t.y, r: t.x + l.w * k, b: t.y + l.h * k }; }
@@ -718,8 +758,16 @@ function drawTable(t, z, hl) {
   }
   ctx.font = 12 * k + "px " + FONT; ctx.fillStyle = C.ink2;
   ctx.fillText(L.info, x0 + w - TF.P * 1.4 * k - ctx.measureText(L.info).width, y0 + TF.T / 2 * k + 12 * k * 0.36);
-  if (!L.rows.length) { ctx.font = TF.FONT * k + "px " + FONT; ctx.fillStyle = C.muted; ctx.fillText("Строк пока нет", x0 + TF.P * k, top + R / 2 + TF.FONT * k * 0.36); }
+  if (!L.rows.length) { ctx.font = TF.FONT * k + "px " + FONT; ctx.fillStyle = C.muted; ctx.fillText(B.edit ? "Строк пока нет — нажмите «+ строка»" : "Строк пока нет", x0 + TF.P * k, top + R / 2 + TF.FONT * k * 0.36); }
   if (L.vol) (L.vparts.length ? drawVolumeGrid : drawVolumes)(t, L, x0, y0 + L.volTop * k, w, k);
+  if (B.edit) {
+    const baseline = y0 + (L.volTop + L.volH + TF.F / 2 + TF.FONT * 0.36) * k;
+    ctx.font = "bold " + TF.FONT * k + "px " + FONT;
+    ctx.fillStyle = "#087f73";
+    ctx.fillText("+ строка", x0 + TF.P * k, baseline);
+    if (L.nextLabel) ctx.fillText(L.nextLabel, x0 + (L.addSplit + TF.P) * k, baseline);
+    if (!L.plan) ctx.fillText("+ план", x0 + (L.planSplit + TF.P) * k, baseline);
+  }
   if (L.plan) drawPlan(t, L, x0, y0, w, k, z);
   outline();
 }
@@ -760,14 +808,15 @@ function drawPlan(t, L, x0, y0, w, k, z) {
     else { ctx.fillStyle = C.desk; ctx.fillRect(sx, sy, sw, shh); }
     ctx.save(); ctx.beginPath(); ctx.rect(sx, sy, sw, shh); ctx.clip();
     const X = (fx) => sx + (fx - c[0]) / (c[2] - c[0]) * sw, Y = (fy) => sy + (fy - c[1]) / (c[3] - c[1]) * shh;
-    for (const zn of B.zones) {
-      if (zn.t !== t.id || zn.s !== sh.id) continue;
+    for (const zone of B.zones) {
+      if (zone.t !== t.id || zone.s !== sh.id) continue;
+      const zn = zoneOnScreen(zone);
       ctx.beginPath();
       for (const ring of [zn.pts, ...(zn.h || [])]) {
         for (let i = 0; i + 1 < ring.length; i += 2) { if (i) ctx.lineTo(X(ring[i]), Y(ring[i + 1])); else ctx.moveTo(X(ring[i]), Y(ring[i + 1])); }
         ctx.closePath();
       }
-      const col = zoneColor(t, zn), free = isFree(zn);
+      const col = zn !== zone ? zn.color : zoneColor(t, zn), free = isFree(zn);
       ctx.fillStyle = css(col, (free ? 60 : 110) / 255); ctx.fill("evenodd");
       ctx.strokeStyle = css(col, (free ? 140 : 230) / 255); ctx.lineWidth = (free ? 1 : 1.5) / z; ctx.stroke();
     }
@@ -1514,8 +1563,9 @@ cv.addEventListener("pointermove", (e) => {
 function pointerEnd(e) {
   if (endEditPointer(e)) return;
   // Щелчок без сдвига — по вкладке плана таблицы.
-  if (pointers.size === 1 && dragging && !dragging.moved && pointers.has(e.pointerId)) {
-    if (planTabAt(e.offsetX / cam.z + cam.x, e.offsetY / cam.z + cam.y)) redraw(true);
+  if (e.type === "pointerup" && pointers.size === 1 && dragging && !dragging.moved && pointers.has(e.pointerId)) {
+    const [x, y] = editPoint(e);
+    if (!openTableActionAt(x, y) && planTabAt(x, y)) redraw(true);
   }
   pointers.delete(e.pointerId);
   if (pointers.size < 2) pinch = null;
@@ -2068,9 +2118,11 @@ function endEditPointer(e) {
       saveObject(base, base.k, data);
     }
   } else if (gesture.tool === "select" && Math.hypot(x - gesture.x, y - gesture.y) * gesture.z < 4) {
-    const cell = tableCellAt(x, y);
-    if (cell?.base) cellEditor(cell);
-    else editBoardObjectAt(x, y);
+    if (!openTableActionAt(x, y)) {
+      const cell = tableCellAt(x, y);
+      if (cell?.base) cellEditor(cell);
+      else editBoardObjectAt(x, y);
+    }
   } else if (gesture.tool === "erase") {
     const base = hitObject(x, y, true);
     if (base) openModal("Удалить предмет?", '<div id="objectFeedback" role="status"></div>', [

@@ -95,7 +95,8 @@ function tableEditor(base) {
   });
   if (!base) return;
   editorActionButtons([
-    ["Добавить строку", () => newTableRow(base)],
+    ["+ строка", () => newTableRow(base)],
+    ...(nextRowTitle(tCols(table)) ? [[tLayout(table).nextLabel, () => newTableRow(base, true)]] : []),
     ["Правка нескольких строк", () => bulkRowsEditor(base)],
     ["Столбцы", () => editTableColumns(base)],
     ["Положение и размер", () => positionEditor(base)],
@@ -110,16 +111,154 @@ function tableEditor(base) {
   ]);
 }
 
-function newTableRow(base) {
-  const table = base.d;
-  const keys = ["uch", "zah", "con", "work", "nsch", "aosr", "note"];
-  const fields = keys.map((key) => inputField(TNAME[key], key, "")).join("");
-  editorForm("Новая строка ИД", fields, async (values) => {
-    const row = { t: table.id, o: Math.max(0, ...tRows(table).map((r) => Number(r.o) || 0)) + 1,
-      sid: "i0", ck: "k0", dwg: "d0" };
-    for (const key of keys) row[recFields.get(key)] = String(values.get(key)).trim();
-    if (!keys.some((key) => row[recFields.get(key)])) throw new Error("Заполните хотя бы одно поле строки");
-    if (await saveObject(null, "rec", row, [], [changeFor("table", base, fieldData(table))])) closeModal();
+const standardTableWorks = ["Опалубка", "Армирование", "Бетон", "Разработка", "Обратная засыпка", "Кладка", "Монтаж"];
+
+function nextTableAddress(value) {
+  const range = value.trim().match(/^(\D*?)(\d+)(\s*[-–—]\s*)(\D*?)(\d+)(\D*)$/);
+  if (range) {
+    const [, first, , separator, second, last, tail] = range;
+    return first + last + separator + second + String(BigInt(last) + 1n).padStart(last.length, "0") + tail;
+  }
+  return value.replace(/\d+(?:\.\d+)?/, (number) => String(BigInt(number.split(".")[0]) + 1n));
+}
+
+function rowSuggestions(key, limit) {
+  const counts = new Map();
+  for (const row of B.recs) {
+    const value = recVal(row, key).trim();
+    if (value) counts.set(value, (counts.get(value) || 0) + 1);
+  }
+  if (key === "work") for (const work of standardTableWorks) if (!counts.has(work)) counts.set(work, 0);
+  return [...counts].sort(([a, n], [b, m]) => m - n || (a < b ? -1 : a > b ? 1 : 0)).slice(0, limit).map(([value]) => value);
+}
+
+function openTableActionAt(x, y) {
+  if (!B.edit || savingEdit) return false;
+  for (const table of [...B.tables].reverse()) {
+    const scale = table.scale || 1;
+    const u = (x - table.x) / scale, v = (y - table.y) / scale;
+    if (u < 0 || v < 0) continue;
+    const layout = tLayout(table);
+    if (u >= layout.w || v >= layout.h) continue;
+    const base = B.objs.get(table.id);
+    const footer = layout.volTop + layout.volH;
+    const row = layout.rows[Math.floor((v - TF.T - layout.headH) / TF.R)];
+    const addressIndex = layout.cols.findIndex((column) => column.k === "zah");
+    if (row?.z && layout.plan && addressIndex >= 0 && u >= layout.colX[addressIndex] &&
+        u < Math.min(layout.colX[addressIndex] + TF.P + 26, layout.colX[addressIndex + 1])) {
+      startTableZone(base, row);
+      return true;
+    }
+    if (!layout.rows.length && v >= layout.volTop - TF.R && v < layout.volTop) {
+      newTableRow(base);
+      return true;
+    }
+    if (v < footer || v >= footer + TF.F || TF.FONT * scale * cam.z < 4) return false;
+    if (u >= layout.planSplit) sheetEditor(base);
+    else newTableRow(base, Boolean(layout.nextLabel && u >= layout.addSplit));
+    return true;
+  }
+  return false;
+}
+
+function newTableRow(base, next = false) {
+  const table = base.d, rows = tRows(table), cols = tCols(table);
+  const last = rows.reduce((record, row) => !record || row.o > record.o || (row.o === record.o && row.id > record.id) ? row : record, null);
+  const columnName = (key) => colTitle(tAllCols(table).find((column) => column.k === key) || { k: key });
+  const address = new Map(cols.filter((column) => ["uch", "zah", "con"].includes(column.k)).map((column) => [column.k, column]));
+  const fields = [
+    ["uch", next && !address.has("zah") ? nextTableAddress(last?.u || "") : last?.u || "", "например: LM1 или ДК1–ДК2"],
+    ["zah", next ? nextTableAddress(last?.z || "") : "", "например: 7 или Лоток №2"],
+    ["con", last?.c || "", "например: LM1, МП2"]
+  ].filter(([key]) => address.has(key));
+  const kindWorks = tKind(table)?.works || [];
+  const allWorks = [...new Set([...(String(table.kind).startsWith("u:") && kindWorks.length ? [] : standardTableWorks),
+    ...kindWorks, ...rowSuggestions("work", 12)])];
+  const previousWorks = last ? (last.u || last.z || last.c ?
+    rows.filter((row) => (row.u || "") === (last.u || "") && (row.z || "") === (last.z || "") && (row.c || "") === (last.c || "")).map((row) => row.w) :
+    [last.w]).filter(Boolean) : [];
+  const lastWorks = [...new Set(previousWorks)];
+  const tableWorks = tKind(table) ? kindWorks : ["Опалубка", "Бетон"];
+  const quick = [];
+  if (lastWorks.some((work) => allWorks.includes(work))) quick.push(["Как в прошлой строке: " + lastWorks.join(", "), lastWorks]);
+  if (tableWorks.length && (new Set(tableWorks).size !== lastWorks.length || tableWorks.some((work) => !lastWorks.includes(work)))) {
+    quick.push(["Все работы таблицы", tableWorks]);
+  }
+  const suggestions = rowSuggestions("who", 6);
+  const chips = (items, type) => items.map((item, index) =>
+    `<button type="button" data-row-${type}="${index}"${type === "work" ? ' aria-pressed="false"' : ""}>${esc(item)}</button>`).join("");
+  const html = fields.map(([key, value, hint]) => inputField(columnName(key), key, value, 'placeholder="' + esc(hint) + '"')).join("") +
+    `<fieldset><legend>${esc(columnName("work"))} — отметьте нужные, по строке на каждый</legend>
+      <div class="row-chips row-quick">${chips(quick.map(([label]) => label), "quick")}</div>
+      <div class="row-chips">${chips(allWorks, "work")}</div>
+      <input name="otherWork" aria-label="другой вид работ" placeholder="другой вид работ" maxlength="200">
+    </fieldset>
+    <label for="add-row-date">${esc(columnName("date"))}</label>
+    <div class="row-date"><span id="add-row-date-text">выбрать</span><input id="add-row-date" name="date" type="date" lang="ru"></div>
+    ${inputField(columnName("who"), "who", last?.who || "", 'placeholder="подрядчик"')}
+    <div class="row-chips">${chips(suggestions, "who")}</div>`;
+  const selected = new Set();
+  let addNext = false;
+  editorForm((next && nextRowTitle(cols) || "Новая строка") + " · " + (fullTitle(table) || "таблица"), html, async (values) => {
+    const continueAdding = addNext;
+    addNext = false;
+    const value = (name) => String(values.get(name) || "").trim();
+    const u = value("uch"), z = value("zah"), c = value("con");
+    const works = [...selected];
+    const other = value("otherWork");
+    if (other && !works.includes(other)) works.push(other);
+    if (!works.length) {
+      if (!u && !z && !c) throw new Error("Отметьте вид работ");
+      works.push("");
+    }
+    const keyFor = (row) => [row.u, row.z, row.c, row.w].map(normW).join("|");
+    const session = B.session;
+    await pullAll(false);
+    if (session !== B.session) return;
+    const current = B.objs.get(table.id);
+    if (current?.rev !== base.rev) throw new Error("Таблица изменилась. Откройте форму заново.");
+    const currentRows = tRows(current.d);
+    const seen = new Set(currentRows.map(keyFor));
+    const additions = [];
+    let order = currentRows.reduce((max, row) => Math.max(max, Number(row.o) || 0), 0) + 1;
+    for (const work of works) {
+      const data = { t: table.id, o: order, u, z, c, w: work, d: value("date"), who: value("who"), sid: "i0", ck: "k0", dwg: "d0" };
+      const key = keyFor(data);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      additions.push(data);
+      order++;
+    }
+    if (additions.length) {
+      const related = additions.slice(1).map((row) => changeFor("rec", null, row));
+      related.push(changeFor("table", base, fieldData(table)));
+      if (!await saveObject(null, "rec", additions[0], [], related)) return;
+    }
+    editMessage(additions.length === works.length ? "Добавлено строк: " + additions.length :
+      "Добавлено: " + additions.length + " (такие строки уже были)");
+    if (continueAdding) newTableRow(B.objs.get(table.id), true);
+    else closeModal();
+  }, "Добавить");
+  const form = $("boardEditorForm");
+  form.elements.date.onchange = () => { $("add-row-date-text").textContent = form.elements.date.value.split("-").reverse().join(".") || "выбрать"; };
+  const modal = $("modal");
+  modal.classList.add("row-editor");
+  disposeModal = () => modal.classList.remove("row-editor");
+  const buttons = $("mButtons");
+  const another = document.createElement("button");
+  another.textContent = "Добавить и следующую";
+  another.onclick = () => { addNext = true; try { form.requestSubmit(); } finally { addNext = false; } };
+  buttons.prepend(another);
+  const workButtons = [...form.querySelectorAll("[data-row-work]")];
+  const paint = () => workButtons.forEach((button, index) => button.setAttribute("aria-pressed", String(selected.has(allWorks[index]))));
+  workButtons.forEach((button, index) => {
+    button.onclick = () => { if (!selected.delete(allWorks[index])) selected.add(allWorks[index]); paint(); };
+  });
+  form.querySelectorAll("[data-row-quick]").forEach((button, index) => {
+    button.onclick = () => { selected.clear(); for (const work of quick[index][1]) if (allWorks.includes(work)) selected.add(work); paint(); };
+  });
+  form.querySelectorAll("[data-row-who]").forEach((button, index) => {
+    button.onclick = () => { form.elements.who.value = suggestions[index]; };
   });
 }
 
@@ -656,7 +795,11 @@ const zoneControls = document.createElement("span");
 zoneControls.className = "board-editor-actions";
 zoneControls.hidden = true;
 $("tools").appendChild(zoneControls);
-for (const [label, run] of [["Назначить захватку", finishZone], ["Отмена контура", cancelZone]]) {
+const zoneDone = document.createElement("button");
+zoneDone.type = "button";
+zoneDone.onclick = finishZone;
+zoneControls.appendChild(zoneDone);
+for (const [label, run] of [["Отмена", cancelZone]]) {
   const button = document.createElement("button");
   button.type = "button";
   button.textContent = label;
@@ -664,11 +807,34 @@ for (const [label, run] of [["Назначить захватку", finishZone],
   zoneControls.appendChild(button);
 }
 
-function startZone(table, sheet, base = null) {
-  zoneCapture = { table, sheet, base, points: [] };
+function startZone(table, sheet, base = null, address = null) {
+  zoneCapture = { table, sheet, base, address, points: [] };
+  zoneDone.textContent = address ? "Готово" : "Назначить захватку";
   zoneControls.hidden = false;
   cv.classList.add("edit");
   editMessage("Отметьте на листе вершины границы, затем назначьте захватку.");
+}
+
+function startTableZone(table, row) {
+  const elements = B.zones.filter((zone) => zone.t === table.id && zone.e === 1);
+  const sheets = sheetsOf(table.d), current = curSheet(table.d);
+  const sheet = elements.some((zone) => zone.s === current?.id) ? current :
+    sheets.find((item) => elements.some((zone) => zone.s === item.id)) || current;
+  if (!sheet) return;
+  showPlanSheet(table.d, sheet);
+  const address = { u: row.u || "", z: row.z };
+  startZone(table, sheet, null, address);
+  if (elements.some((zone) => zone.s === sheet.id)) {
+    zoneCapture.picks = new Map();
+    zoneCapture.color = assignedZoneColor(table.d, {}, address.u, address.z);
+    editMessage("Захватка " + zahLabel(address.u, address.z) + " · касайтесь элементов. Повторное касание снимает отметку.");
+  } else {
+    editMessage("Захватка " + zahLabel(address.u, address.z) + " · отметьте вершины границы и нажмите «Готово».");
+  }
+}
+
+function zoneOnScreen(zone) {
+  return zoneCapture?.picks?.get(zone.id)?.data || zone;
 }
 
 function cancelZone() {
@@ -685,6 +851,20 @@ function addZonePoint(x, y) {
   if (!box || x < box.x || y < box.y || x > box.x + box.width || y > box.y + box.height) return;
   const [l, t, r, b] = sheetCrop(zoneCapture.sheet);
   const fx = l + (x - box.x) / box.width * (r - l), fy = t + (y - box.y) / box.height * (b - t);
+  if (zoneCapture.picks) {
+    const target = planZoneAt(zoneCapture.table.d, x, y);
+    if (!target) { editMessage("Здесь нет элемента — коснитесь границы на листе."); return; }
+    const { picks, address, color } = zoneCapture;
+    if (picks.has(target.id)) picks.delete(target.id);
+    else {
+      const current = target.d;
+      const same = zkey(current.u, current.z) === zkey(address.u, address.z);
+      const assignment = same ? { u: "", z: "", color: FREE, e: 1 } : { ...address, color, e: 1 };
+      picks.set(target.id, changeFor("zone", target, { ...fieldData(current), ...assignment }));
+    }
+    redraw(true);
+    return;
+  }
   const points = zoneCapture.points;
   if (points.length >= 800) return;
   if (points.length && Math.hypot(points.at(-2) - fx, points.at(-1) - fy) < 0.00001) return;
@@ -711,11 +891,16 @@ function drawZoneDraft(table, sheet, X, Y, zoom) {
   }
 }
 
-function finishZone() {
-  if (!zoneCapture) return;
-  const { table, sheet, base, points } = zoneCapture;
+async function finishZone() {
+  if (!zoneCapture || savingEdit) return;
+  const { table, sheet, base, points, address, picks } = zoneCapture;
+  if (picks) {
+    if (picks.size && !await saveObject(table, "table", { ...fieldData(table.d), zc: "own" }, [], [...picks.values()])) return;
+    cancelZone();
+    return;
+  }
   if (points.length < 6 || ringArea(points, 1) < 1e-8) { editMessage("Отметьте не менее трёх вершин с ненулевой площадью."); return; }
-  zoneEditor(table, sheet, base, points.slice());
+  zoneEditor(table, sheet, base, points.slice(), address);
 }
 
 function zoneList(table, sheet) {
@@ -728,8 +913,8 @@ function zoneList(table, sheet) {
   for (const button of $("mBody").querySelectorAll("[data-zone]")) button.onclick = entries[Number(button.dataset.zone)].open;
 }
 
-function zoneEditor(table, sheet, base, points = null) {
-  const zone = base?.d || { t: table.id, s: sheet.id, pts: points, color: inkColor() };
+function zoneEditor(table, sheet, base, points = null, address = null) {
+  const zone = base?.d || { t: table.id, s: sheet.id, pts: points, color: inkColor(), ...address };
   const rows = tRows(table.d);
   const suggestions = (field) => [...new Set(rows.map((row) => row[field]).filter(Boolean))]
     .map((value) => `<option value="${esc(value)}"></option>`).join("");
