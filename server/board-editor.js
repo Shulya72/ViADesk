@@ -136,8 +136,8 @@ function rowSuggestions(key, limit) {
 function openTableActionAt(x, y) {
   if (!B.edit || savingEdit) return false;
   for (const table of [...B.tables].reverse()) {
-    const scale = table.scale || 1;
-    const u = (x - table.x) / scale, v = (y - table.y) / scale;
+    const { x: left, y: top, scale = 1 } = tablePlacement(table);
+    const u = (x - left) / scale, v = (y - top) / scale;
     if (u < 0 || v < 0) continue;
     const layout = tLayout(table);
     if (u >= layout.w || v >= layout.h) continue;
@@ -286,7 +286,7 @@ function editTableColumns(base) {
   const columns = tAllCols(base.d);
   const fields = columns.map((column, index) => inputField(colTitle(column), "n" + index, column.n || "",
     'placeholder="' + esc(colTitle(column)) + '"') +
-    `<label class="check"><input type="checkbox" name="c${index}"${column.h ? "" : " checked"}> Показывать столбец</label>`).join("");
+    `<label class="check"><input type="checkbox" name="c${index}"${column.h ? "" : " checked"}> Показывать: ${esc(colTitle(column))}</label>`).join("");
   editorForm("Столбцы таблицы", fields, async (values) => {
     const cols = columns.map((column, index) => ({ ...column, n: String(values.get("n" + index)).trim(),
       h: values.has("c" + index) ? 0 : 1 }));
@@ -299,17 +299,27 @@ function editTableColumns(base) {
 function newTableColumn(base) {
   const types = [["", "Текст"], ["num", "Число"], ["date", "Дата"], ["mark", "Отметка"], ["list", "Список"]];
   editorForm("Новый столбец", inputField("Название", "name", "", "required") +
-    selectField("Тип", "type", types, "text") + '<label>Варианты списка (по одному на строку)<textarea name="options" maxlength="2000"></textarea></label>',
+    selectField("Тип", "type", types, "") + '<label>Варианты списка (по одному на строку)<textarea name="options" maxlength="2000"></textarea></label>',
   async (values) => {
     const name = String(values.get("name")).trim();
     const type = values.get("type");
     const options = [...new Set(values.get("options").split(/\r?\n/).map((value) => value.trim()).filter(Boolean))];
     if (!name) throw new Error("Укажите название столбца");
-    if (type === "list" && !options.length) throw new Error("Добавьте варианты списка");
-    const column = { k: "c" + objectId().slice(0, 12), n: name, ty: type };
-    if (type === "list") column.op = options.map((value) => [value, inkColor()]);
-    const table = { ...fieldData(base.d), cols: [...tAllCols(base.d), column] };
-    if (await saveObject(base, "table", table)) editTableColumns(B.objs.get(base.id));
+    const cols = tAllCols(base.d).slice();
+    const standard = cols.findIndex((column) => tOrder(base.d).includes(column.k) &&
+      [colTitle(column), TNAME[column.k]].some((title) => title?.toLocaleLowerCase("ru") === name.toLocaleLowerCase("ru")));
+    if (standard >= 0) {
+      const column = cols[standard];
+      if (!column.h) { editMessage("Столбец «" + colTitle(column) + "» уже показывается."); return; }
+      cols[standard] = { ...column, h: 0 };
+    } else {
+      if (type === "list" && !options.length) throw new Error("Добавьте варианты списка");
+      const column = { k: "c" + objectId().slice(0, 12), n: name, ty: type };
+      if (type === "list") column.op = options.map((value) => [value, inkColor()]);
+      const work = cols.findIndex((item) => item.k === "work");
+      cols.splice(work >= 0 ? work + 1 : cols.length, 0, column);
+    }
+    if (await saveObject(base, "table", { ...fieldData(base.d), cols })) closeModal();
   });
 }
 
@@ -330,17 +340,48 @@ function editBoardObjectAt(x, y) {
   if (image) positionEditor(B.objs.get(image.id));
 }
 
+async function moveTableBlock(base, x, y, scale) {
+  const selected = base.d, placement = tablePlacement(selected);
+  const root = selected._block?.root || selected;
+  const members = selected._block?.cells.map(({ table }) => table) || [selected];
+  if (members.some((table) => table.lk)) {
+    editMessage("Открепите закреплённые таблицы блока перед перемещением или изменением размера.");
+    return false;
+  }
+  const factor = scale / (placement.scale || 1);
+  const rootX = x - (placement.x - root.x) * factor, rootY = y - (placement.y - root.y) * factor;
+  const left = rootX + Math.min(...members.map((table) => tablePlacement(table).x - root.x)) * factor;
+  const top = rootY + Math.min(...members.map((table) => tablePlacement(table).y - root.y)) * factor;
+  const section = B.frames.filter((frame) => left >= frame.x && left < frame.x + frame.w &&
+    top >= frame.y && top < frame.y + frame.h).sort((a, b) => a.w * a.h - b.w * b.h)[0];
+  const dataFor = (table) => {
+    // Сохраняем координаты в геометрии клиента, который расположил таблицы на доске.
+    const data = { ...fieldData(table), x: rootX + (table.x - root.x) * factor,
+      y: rootY + (table.y - root.y) * factor, scale };
+    if (section) data.sec = section.id; else delete data.sec;
+    return data;
+  };
+  const related = members.filter((table) => table !== selected)
+    .map((table) => changeFor("table", B.objs.get(table.id), dataFor(table)));
+  return saveObject(base, "table", dataFor(selected), [], related);
+}
+
 function positionEditor(base) {
   const current = base.d;
   const image = base.k === "image";
   const label = image ? "Ширина" : "Масштаб";
-  const ratio = image ? current.w : current.scale || 1;
-  editorForm("Положение и размер", inputField("По горизонтали", "x", current.x, 'type="number" step="any" required') +
-    inputField("По вертикали", "y", current.y, 'type="number" step="any" required') +
+  const placement = base.k === "table" ? tablePlacement(current) : current;
+  const ratio = image ? current.w : placement.scale || 1;
+  editorForm("Положение и размер", inputField("По горизонтали", "x", placement.x, 'type="number" step="any" required') +
+    inputField("По вертикали", "y", placement.y, 'type="number" step="any" required') +
     inputField(label, "size", ratio, 'type="number" step="any" min="0.0001" required'), async (values) => {
       const x = Number(values.get("x")), y = Number(values.get("y")), size = Number(values.get("size"));
       if (![x, y, size].every(Number.isFinite) || size <= 0) throw new Error("Укажите координаты и положительный размер");
       if (current.lk) throw new Error("Открепите предмет, чтобы перемещать или менять размер");
+      if (base.k === "table") {
+        if (await moveTableBlock(base, x, y, size)) closeModal();
+        return;
+      }
       const dimensions = image ? { w: size, h: current.h * size / current.w } : { scale: size };
       if (await saveObject(base, base.k, { ...fieldData(current), x, y, ...dimensions })) closeModal();
     });
@@ -747,9 +788,8 @@ function sheetEditor(base) {
     const selectedSheet = () => sheets.find((sheet) => sheet.id === $("boardEditorForm").elements.sheet.value);
     $("boardEditorForm").elements.sheet.onchange = () => { $("boardEditorForm").elements.name.value = selectedSheet()?.n || ""; };
     const show = () => {
-      TAB.set(table.id, sheets.indexOf(selectedSheet()));
-      table._tab = TAB.get(table.id);
-      table._lay = null;
+      choosePlanTab(table, sheets.indexOf(selectedSheet()));
+      redraw(true);
       const box = sheetBox(table);
       if (box) fitRect(box.x, box.y, box.x + box.width, box.y + box.height);
     };
@@ -805,9 +845,9 @@ function cropSheetEditor(base, sheet) {
 }
 
 function sheetBox(table) {
-  const plan = tLayout(table).plan, scale = table.scale || 1;
+  const plan = tLayout(table).plan, { x, y, scale = 1 } = tablePlacement(table);
   if (!plan) return null;
-  return { x: table.x + PF.PAD * scale, y: table.y + plan.sheetTop * scale, width: plan.sheetW * scale, height: plan.sheetH * scale };
+  return { x: x + PF.PAD * scale, y: y + plan.sheetTop * scale, width: plan.sheetW * scale, height: plan.sheetH * scale };
 }
 
 let zoneCapture = null;
@@ -976,9 +1016,7 @@ function zoneEditor(table, sheet, base, points = null, address = null) {
     }
   });
   if (base && !points) editorActionButtons([["Перерисовать границу", () => {
-    TAB.set(table.id, sheetsOf(table.d).indexOf(sheet));
-    table.d._tab = TAB.get(table.id);
-    table.d._lay = null;
+    choosePlanTab(table.d, sheetsOf(table.d).indexOf(sheet));
     const box = sheetBox(table.d);
     fitRect(box.x, box.y, box.x + box.width, box.y + box.height);
     closeModal();
@@ -1167,9 +1205,7 @@ function confirmPlanElements(table, sheet, found) {
 
 function showPlanSheet(table, sheet) {
   const index = sheetsOf(table).findIndex((item) => item.id === sheet.id);
-  TAB.set(table.id, index);
-  table._tab = index;
-  table._lay = null;
+  choosePlanTab(table, index);
   const box = sheetBox(table);
   if (box) fitRect(box.x, box.y, box.x + box.width, box.y + box.height);
 }

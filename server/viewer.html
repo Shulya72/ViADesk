@@ -288,6 +288,7 @@ function rebuild() {
   B.zones = by.zone.map((o) => o.d).filter((z) => tids.has(z.t) && Array.isArray(z.pts) && z.pts.length >= 6);
   // Открытая вкладка плана — своя у каждой таблицы, переживает обновление доски.
   for (const t of B.tables) t._tab = TAB.get(t.id) || 0;
+  rebuildTableBlocks();
   for (const t of B.texts) t._w = null;
   for (const c of B.callouts) c._w = null;
   for (const r of B.rows) r._key = null;
@@ -617,7 +618,7 @@ function tLayout(t) {
   let total = widths.reduce((a, b) => a + b, 0);
   const prefix = secPrefix(t);
   const kd = tKind(t), chip = kd ? "вид: " + kd.section + " · " + kd.name.toLowerCase() : "";
-  const vol = cols.some((c) => isVolK(c.k)) && (rows.length || B.edit) ? volumes(t, rows) : null;
+  const vol = cols.some((c) => isVolK(c.k)) ? volumes(t, rows) : null;
   const vparts = vol ? tParts(t) : [];
   const swatch = new Map();
   for (const f of B.fills) if (f.lt === t.id && !swatch.has(zkey(f.lu, f.lz))) swatch.set(zkey(f.lu, f.lz), f.color);
@@ -655,7 +656,85 @@ function tLayout(t) {
   t._lay = { rows, cols, colX, w: total, h, info, prefix, vol, volTop, volH, missing, swatch, plan, hasPlan: !!sheets.length, headH, chip, vparts, addSplit, nextLabel, planSplit: total - planAddW };
   return t._lay;
 }
-function tableBox(t) { const l = tLayout(t), k = t.scale || 1; return { l: t.x, t: t.y, r: t.x + l.w * k, b: t.y + l.h * k }; }
+function rebuildTableBlocks() {
+  const byId = new Map(B.tables.map((table) => [table.id, table]));
+  const groups = new Map();
+  for (const table of B.tables) {
+    table._block = table._placement = null;
+    let key = table.gb, depth = 0;
+    if (!key) {
+      // Старые доски хранят ссылку на таблицу слева.
+      const seen = new Set([table.id]);
+      let left = table;
+      while (left.dk && byId.has(left.dk) && !seen.has(left.dk)) {
+        left = byId.get(left.dk);
+        seen.add(left.id);
+        depth++;
+      }
+      if (left.dk && seen.has(left.dk)) continue;
+      key = left.gb || left.id;
+    }
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ table, depth });
+  }
+  for (const [id, members] of groups) {
+    if (members.length < 2) continue;
+    members.sort((a, b) => a.depth - b.depth || (a.table.gr || 0) - (b.table.gr || 0) ||
+      (a.table.gc || 0) - (b.table.gc || 0) || a.table.id.localeCompare(b.table.id));
+    const root = members.find(({ table }) => table.id === id)?.table || members[0].table;
+    let lastColumn = Math.max(0, ...members.map(({ table }) => table.gc || 0));
+    const occupied = new Set();
+    const cells = members.map(({ table, depth }) => {
+      const row = table.gr || 0;
+      let column = depth ? ++lastColumn : table.gc || 0;
+      if (occupied.has(column + ":" + row)) column = ++lastColumn;
+      occupied.add(column + ":" + row);
+      return { table, row, column };
+    });
+    const block = { root, cells };
+    for (const { table } of cells) table._block = block;
+    layoutTableBlock(block);
+  }
+}
+
+function layoutTableBlock(block) {
+  const { root, cells } = block;
+  const scale = root.scale || 1, gap = 24 * scale;
+  const widths = new Map(), heights = new Map();
+  for (const { table, column, row } of cells) {
+    const { w, h } = tLayout(table);
+    widths.set(column, Math.max(widths.get(column) || 0, w * scale));
+    heights.set(row, Math.max(heights.get(row) || 0, h * scale));
+  }
+  const axis = (sizes, key, origin) => {
+    const starts = new Map();
+    let offset = 0;
+    for (const index of [...sizes.keys()].sort((a, b) => a - b)) {
+      starts.set(index, offset);
+      offset += sizes.get(index) + gap;
+    }
+    const shift = origin - starts.get(key);
+    for (const [index, start] of starts) starts.set(index, start + shift);
+    return starts;
+  };
+  const anchor = cells.find(({ table }) => table === root);
+  const xs = axis(widths, anchor.column, root.x), ys = axis(heights, anchor.row, root.y);
+  for (const { table, column, row } of cells) table._placement = { x: xs.get(column), y: ys.get(row), scale };
+}
+
+function choosePlanTab(table, index) {
+  TAB.set(table.id, index);
+  table._tab = index;
+  table._lay = null;
+  if (table._block) layoutTableBlock(table._block);
+}
+
+function tablePlacement(table) { return table._placement || table; }
+
+function tableBox(t) {
+  const { w, h } = tLayout(t), { x, y, scale = 1 } = tablePlacement(t);
+  return { l: x, t: y, r: x + w * scale, b: y + h * scale };
+}
 function fitText(s, w) {
   if (w <= 0) return "";
   if (ctx.measureText(s).width <= w * 1.04) return s;
@@ -663,7 +742,10 @@ function fitText(s, w) {
   return s.slice(0, n) + "…";
 }
 function drawTable(t, z, hl) {
-  const L = tLayout(t), k = t.scale || 1, x0 = t.x, y0 = t.y, w = L.w * k, h = L.h * k;
+  const L = tLayout(t), { x, y, scale: k = 1 } = tablePlacement(t);
+  const drag = editGesture?.tableDrag;
+  const preview = drag?.members.has(t.id) ? drag : null;
+  const x0 = x + (preview?.dx || 0), y0 = y + (preview?.dy || 0), w = L.w * k, h = L.h * k;
   if (!visible(x0, y0, x0 + w, y0 + h)) return;
   rrect(x0, y0, w, h, 8 * k); ctx.fillStyle = "#fff"; ctx.fill();
   ctx.save(); ctx.beginPath(); ctx.rect(x0, y0, w, TF.T * k); ctx.clip();
@@ -873,11 +955,11 @@ function drawPlan(t, L, x0, y0, w, k, z) {
 /** Щелчок по вкладке плана — открыть лист. */
 function planTabAt(wx, wy) {
   for (const t of B.tables) {
-    const L = tLayout(t), P = L.plan, k = t.scale || 1;
+    const L = tLayout(t), P = L.plan, { x, y, scale: k = 1 } = tablePlacement(t);
     if (!P || !P.tabsH) continue;
-    const u = (wx - t.x) / k, v = (wy - t.y) / k;
+    const u = (wx - x) / k, v = (wy - y) / k;
     if (v < P.top + PF.HEAD || v > P.top + PF.HEAD + P.tabsH) continue;
-    for (let i = 0; i < P.tabX.length - 1; i++) if (u >= P.tabX[i] && u < P.tabX[i + 1]) { t._tab = i; TAB.set(t.id, i); t._lay = null; return true; }
+    for (let i = 0; i < P.tabX.length - 1; i++) if (u >= P.tabX[i] && u < P.tabX[i + 1]) { choosePlanTab(t, i); return true; }
   }
   return false;
 }
@@ -1223,7 +1305,7 @@ function scheduleSave() {
   saveTimer = setTimeout(() => {
     if (B.seq === sinceSaved) return;
     sinceSaved = B.seq;
-    DB.put("boards", B.board, { seq: B.seq, objs: [...B.objs.values()].map((o) => [o.id, o.k, o.rev, o.d]) });
+    DB.put("boards", B.board, { seq: B.seq, objs: [...B.objs.values()].map((o) => [o.id, o.k, o.rev, fieldData(o.d)]) });
   }, 1500);
 }
 
@@ -2028,8 +2110,8 @@ function objectEditor(base, x, y) {
 
 function tableCellAt(x, y) {
   for (const table of [...B.tables].reverse()) {
-    const scale = table.scale || 1;
-    const localX = (x - table.x) / scale, localY = (y - table.y) / scale;
+    const { x: left, y: top, scale = 1 } = tablePlacement(table);
+    const localX = (x - left) / scale, localY = (y - top) / scale;
     if (localX < 0 || localY < TF.T) continue;
     const layout = tLayout(table);
     const row = layout.rows[Math.floor((localY - TF.T - layout.headH) / TF.R)];
@@ -2105,13 +2187,29 @@ function beginEditPointer(e) {
     inkGesture = { data: { kind: editTool, color: inkColor(), w: marker ? 16 : 3, pts: [x, y, 0.5] } };
     redraw(true);
   }
-  if (editGesture.tool === "select") editGesture.base = hitObject(x, y, false);
+  if (editGesture.tool === "select") {
+    const table = [...B.tables].reverse().find((item) => {
+      const box = tableBox(item);
+      return x >= box.l && x < box.r && y >= box.t && y < box.t + TF.T * (tablePlacement(item).scale || 1);
+    });
+    if (table) {
+      const members = table._block?.cells.map((cell) => cell.table) || [table];
+      editGesture.tableDrag = { base: B.objs.get(table.id), members: new Set(members.map((item) => item.id)),
+        locked: members.some((item) => item.lk), dx: 0, dy: 0 };
+    } else editGesture.base = hitObject(x, y, false);
+  }
   return true;
 }
 
 function moveEditPointer(e) {
   if (!editGesture || editGesture.pointer !== e.pointerId) return false;
   if (zoneCapture?.elements) trackElementPoint(...editPoint(e));
+  if (editGesture.tableDrag && !editGesture.tableDrag.locked) {
+    const [x, y] = editPoint(e);
+    editGesture.tableDrag.dx = x - editGesture.x;
+    editGesture.tableDrag.dy = y - editGesture.y;
+    redraw(true);
+  }
   if (inkGesture) {
     const pts = inkGesture.data.pts;
     const [x, y] = editPoint(e);
@@ -2129,7 +2227,7 @@ function endEditPointer(e) {
   const [x, y] = editPoint(e);
   const ink = inkGesture;
   editGesture = inkGesture = null;
-  if (ink) redraw(true);
+  if (ink || gesture.tableDrag) redraw(true);
   if (e.type === "pointercancel") return true;
   if (ink) {
     strokeQueue.push(ink.data);
@@ -2139,6 +2237,12 @@ function endEditPointer(e) {
     else addZonePoint(x, y);
   } else if (gesture.tool === "text") {
     objectEditor(null, x, y);
+  } else if (gesture.tableDrag) {
+    const { base } = gesture.tableDrag;
+    const dx = x - gesture.x, dy = y - gesture.y;
+    const placement = tablePlacement(base.d);
+    if (Math.hypot(dx, dy) * gesture.z < 4) tableEditor(base);
+    else moveTableBlock(base, placement.x + dx, placement.y + dy, placement.scale || 1);
   } else if (gesture.tool === "select" && gesture.base) {
     const { base } = gesture;
     const dx = x - gesture.x, dy = y - gesture.y;
@@ -2170,6 +2274,7 @@ function endEditPointer(e) {
 function setEditor(auth) {
   B.edit = !!auth;
   for (const table of B.tables) table._lay = null;
+  rebuildTableBlocks();
   B.session = auth?.session || "";
   B.editor = auth?.name || "";
   $("tools").hidden = $("journalBtn").hidden = !auth;
