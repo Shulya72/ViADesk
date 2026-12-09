@@ -617,7 +617,7 @@ function tLayout(t) {
   let total = widths.reduce((a, b) => a + b, 0);
   const prefix = secPrefix(t);
   const kd = tKind(t), chip = kd ? "вид: " + kd.section + " · " + kd.name.toLowerCase() : "";
-  const vol = cols.some((c) => isVolK(c.k)) && rows.length ? volumes(t, rows) : null;
+  const vol = cols.some((c) => isVolK(c.k)) && (rows.length || B.edit) ? volumes(t, rows) : null;
   const vparts = vol ? tParts(t) : [];
   const swatch = new Map();
   for (const f of B.fills) if (f.lt === t.id && !swatch.has(zkey(f.lu, f.lz))) swatch.set(zkey(f.lu, f.lz), f.color);
@@ -640,7 +640,16 @@ function tLayout(t) {
     const cur = curSheet(t), tabsH = sheets.length > 1 ? PF.TABS : 0, tabX = [PF.PAD];
     sheets.forEach((sh, i) => tabX.push(tabX[i] + tw(sheetName(t, i), 12.5, true) + 26 + 6));
     const sheetW = total - 2 * PF.PAD, sheetH = sheetW * sheetAspect(cur);
-    plan = { top: h, tabsH, tabX, sheetTop: h + PF.HEAD + tabsH, sheetW, sheetH, legend: planLegend(t) };
+    let right = total - 12;
+    const actions = B.edit ? [
+      ["color", t.zc === "own" ? "Цвет: свой ▾" : "Цвет: по ИГС ▾"],
+      ["sheet", "+ лист"], ["elements", "Элементы ▾"], ["outline", "Обвести захватку"]
+    ].reverse().map(([id, label]) => {
+      const end = right, start = right - measure(label, 13, true) - 24;
+      right = start - 8;
+      return { id, label, start, end };
+    }).reverse() : [];
+    plan = { top: h, tabsH, tabX, sheetTop: h + PF.HEAD + tabsH, sheetW, sheetH, legend: planLegend(t), actions };
     h += PF.HEAD + tabsH + sheetH + PF.PAD + PF.LEG;
   }
   t._lay = { rows, cols, colX, w: total, h, info, prefix, vol, volTop, volH, missing, swatch, plan, hasPlan: !!sheets.length, headH, chip, vparts, addSplit, nextLabel, planSplit: total - planAddW };
@@ -788,8 +797,19 @@ function drawPlan(t, L, x0, y0, w, k, z) {
     tx0 += ctx.measureText(ps).width + 14 * k;
   }
   ctx.font = 12.5 * k + "px " + FONT; ctx.fillStyle = C.muted;
-  const sub = [sheetsOf(t).length === 1 && sh.n ? sh.n : "", t.zc === "own" ? "цвет — свой у каждой захватки" : "цвет — по ИГС"].filter(Boolean).join(" · ");
-  ctx.fillText(sub, tx0, ty);
+  const sub = sheetsOf(t).length === 1 ? sh.n || "" : "";
+  const subRight = x0 + (P.actions[0]?.start ?? L.w) * k;
+  ctx.fillText(fitText(sub, subRight - tx0 - 12 * k), tx0, ty);
+  for (const action of P.actions) {
+    const x = x0 + action.start * k, width = (action.end - action.start) * k, height = (PF.HEAD - 16) * k;
+    const primary = action.id === "outline";
+    rrect(x, top + 8 * k, width, height, height / 2);
+    ctx.fillStyle = primary ? "#087f73" : "#e2e7ef";
+    ctx.fill();
+    ctx.font = "bold " + 13 * k + "px " + FONT;
+    ctx.fillStyle = primary ? "#fff" : C.ink;
+    ctx.fillText(action.label, x + 12 * k, top + (PF.HEAD / 2 + 13 * 0.36) * k);
+  }
   if (P.tabsH) {
     const ty0 = top + PF.HEAD * k;
     for (let i = 0; i < P.tabX.length - 1; i++) {
@@ -811,6 +831,7 @@ function drawPlan(t, L, x0, y0, w, k, z) {
     for (const zone of B.zones) {
       if (zone.t !== t.id || zone.s !== sh.id) continue;
       const zn = zoneOnScreen(zone);
+      if (!zn) continue;
       ctx.beginPath();
       for (const ring of [zn.pts, ...(zn.h || [])]) {
         for (let i = 0; i + 1 < ring.length; i += 2) { if (i) ctx.lineTo(X(ring[i]), Y(ring[i + 1])); else ctx.moveTo(X(ring[i]), Y(ring[i + 1])); }
@@ -861,6 +882,9 @@ function planTabAt(wx, wy) {
   return false;
 }
 // Итоги объёмов сеткой (0.24, вид с частями): строки — виды работ, столбцы — части и «Всего» (как TableDraw.drawVolumeGrid).
+function drawProjectLink(txt, x0, w, y, k) {
+  if (B.edit) txt("+ проект", x0 + w - (14 + measure("+ проект", 13.5, true)) * k, y, 13.5, "#087f73", true);
+}
 function drawVolumeGrid(t, L, x0, top, w, k) {
   ctx.fillStyle = "#f7f9fc"; ctx.fillRect(x0, top, w, L.volH * k);
   ctx.strokeStyle = "#aab6cc"; ctx.lineWidth = 1.2 * k; ctx.beginPath();
@@ -868,7 +892,8 @@ function drawVolumeGrid(t, L, x0, top, w, k) {
   const txt = (s, x, y, size, color, bold) => { ctx.font = (bold ? "bold " : "") + size * k + "px " + FONT; ctx.fillStyle = color; ctx.fillText(s, x, y); return ctx.measureText(s).width; };
   const Lx = x0 + 14 * k, hy = top + 25 * k, ps = L.vparts;
   const hw = txt("Объёмы · " + (t.title || "таблица"), Lx, hy, 15, C.ink, true);
-  txt("факт — сумма по схемам; проект — для каждой части (вписывают в приложении)", Lx + hw + 12 * k, hy, 12.5, C.muted, false);
+  txt("факт — сумма по схемам; проект — для каждой части", Lx + hw + 12 * k, hy, 12.5, C.muted, false);
+  drawProjectLink(txt, x0, w, hy, k);
   const pw = (L.w - 150 - 210) / ps.length, colL = (i) => x0 + (150 + i * pw) * k, totL = x0 + (L.w - 210) * k, gy = top + (34 + 17) * k;
   ps.forEach(([, pn], i) => txt(pn, colL(i) + 10 * k, gy, 12.5, "#1f4fa0", true));
   txt("Всего", totL + 10 * k, gy, 12.5, "#1f4fa0", true);
@@ -922,7 +947,8 @@ function drawVolumes(t, L, x0, top, w, k) {
   const txt = (s, x, y, size, color, bold) => { ctx.font = (bold ? "bold " : "") + size * k + "px " + FONT; ctx.fillStyle = color; ctx.fillText(s, x, y); return ctx.measureText(s).width; };
   const Lx = x0 + 14 * k, hy = top + 25 * k;
   const hw = txt("Объёмы · " + (t.title || "таблица"), Lx, hy, 15, C.ink, true);
-  txt("факт — сумма столбца «Объём по схеме», проект — вписывают в приложении", Lx + hw + 12 * k, hy, 12.5, C.muted, false);
+  txt("факт — сумма столбца «Объём по схеме»", Lx + hw + 12 * k, hy, 12.5, C.muted, false);
+  drawProjectLink(txt, x0, w, hy, k);
   if (!L.vol.length) { txt("Объёмы в столбце «Объём по схеме» пока не вписаны", Lx, top + 62 * k, 13.5, C.muted, false); return; }
   const xN = x0 + 170 * k, xF = x0 + 300 * k, xP = x0 + 460 * k, xD = x0 + 650 * k;
   L.vol.forEach((v, i) => {
@@ -935,7 +961,7 @@ function drawVolumes(t, L, x0, top, w, k) {
     if (v.plan == null) { txt("не вписан", xP, big, 14, C.muted); return; }
     txt(volFmt(v.plan) + (v.unit ? " " + v.unit : ""), xP, big, 16, C.ink, true);
     const over = v.fact > v.plan + 1e-9, d = Math.abs(v.fact - v.plan), pct = v.plan > 0 ? Math.round(v.fact / v.plan * 100) : 0;
-    const chip = over ? `перебор +${volFmt(d)} ${v.unit} · +${(d / v.plan * 100).toFixed(1).replace(".", ",")} %` : `осталось ${volFmt(d)} ${v.unit}`.trim();
+    const chip = over ? `перебор +${volFmt(d)} ${v.unit} · +${v.plan > 0 ? (d / v.plan * 100).toFixed(1).replace(".", ",") + " %" : "от нулевого проекта"}` : `осталось ${volFmt(d)} ${v.unit}`.trim();
     ctx.font = "bold " + 13.5 * k + "px " + FONT; const cw = ctx.measureText(chip).width + 22 * k;
     rrect(xD, ry + 13 * k, cw, 24 * k, 12 * k); ctx.fillStyle = over ? "#be2a2a" : "#e2eafa"; ctx.fill();
     txt(chip, xD + 11 * k, ry + 30 * k, 13.5, over ? "#fff" : "#1f4fa0", true);
@@ -2018,9 +2044,10 @@ const recFields = new Map(Object.entries({
 
 function cellEditor({ base, column }) {
   const key = column.k, part = partOf(key);
+  if (isVolK(key)) { factVolumeEditor(base, column); return; }
   const oldValue = recVal(base.d, key);
   const date = isDate(key) || column.ty === "date";
-  const numeric = isVolK(key) || column.ty === "num";
+  const numeric = column.ty === "num";
   const mark = column.ty === "mark";
   const options = isSt(key) ? statuses(TGROUP[key]).map((status) => [status.id, status.name]) :
     column.ty === "list" ? [["", "—"], ...(column.op || []).map(([name]) => [name, name])] : null;
@@ -2070,6 +2097,7 @@ function beginEditPointer(e) {
   const [x, y] = editPoint(e);
   editGesture = { pointer: e.pointerId, tool: zoneCapture ? "zone" : editTool, x, y, z: cam.z };
   cv.setPointerCapture(e.pointerId);
+  if (editGesture.tool === "zone" && zoneCapture?.elements) zoneCapture.trail = [[x, y]];
   if (editGesture.tool === "pen" || editGesture.tool === "marker") {
     const marker = editTool === "marker";
     inkGesture = { data: { kind: editTool, color: inkColor(), w: marker ? 16 : 3, pts: [x, y, 0.5] } };
@@ -2081,6 +2109,7 @@ function beginEditPointer(e) {
 
 function moveEditPointer(e) {
   if (!editGesture || editGesture.pointer !== e.pointerId) return false;
+  if (zoneCapture?.elements) trackElementPoint(...editPoint(e));
   if (inkGesture) {
     const pts = inkGesture.data.pts;
     const [x, y] = editPoint(e);
@@ -2104,7 +2133,8 @@ function endEditPointer(e) {
     strokeQueue.push(ink.data);
     flushStrokes();
   } else if (gesture.tool === "zone") {
-    addZonePoint(x, y);
+    if (zoneCapture?.elements) finishElementGesture(gesture.x, gesture.y, x, y);
+    else addZonePoint(x, y);
   } else if (gesture.tool === "text") {
     objectEditor(null, x, y);
   } else if (gesture.tool === "select" && gesture.base) {
@@ -2137,6 +2167,7 @@ function endEditPointer(e) {
 
 function setEditor(auth) {
   B.edit = !!auth;
+  for (const table of B.tables) table._lay = null;
   B.session = auth?.session || "";
   B.editor = auth?.name || "";
   $("tools").hidden = $("journalBtn").hidden = !auth;

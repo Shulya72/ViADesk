@@ -92,3 +92,25 @@ test("browser worker keeps an opening and splits a slab at a zigzag seam", () =>
   assert.equal(slab.seams.length, 1);
   assert.ok(slab.elements.some((element) => element.holes.length));
 });
+
+test("browser worker creates a contour from a tap and cuts a saved element", () => {
+  const worker = planWorker();
+  const width = 120, height = 100;
+  const bytes = new Uint8Array(width * height).fill(255);
+  for (let y = 20; y <= 75; y++) {
+    for (let x = 15; x <= 100; x++) {
+      if (x === 15 || x === 100 || y === 20 || y === 75) bytes[y * width + x] = 0;
+    }
+  }
+  worker({ op: "raster", width, height, bytes: bytes.buffer });
+  const magic = worker({ op: "magic", x: 45, y: 43, gap: 3 });
+  assert.equal(magic.leaked, false);
+  assert.ok(magic.points.length >= 8);
+  const element = { id: 0, outer: [0.1, 0.15, 0.9, 0.15, 0.9, 0.8, 0.1, 0.8], holes: [] };
+  const split = worker({ op: "split", aspect: 0.7, path: [0.05, 0.5, 0.95, 0.5], elements: [element] });
+  assert.equal(split.changes.length, 1);
+  assert.equal(split.changes[0].pieces.length, 2);
+  const cut = worker({ op: "erase", aspect: 0.7, path: [0.05, 0.5, 0.95, 0.5], radius: 0.04, elements: [element] });
+  assert.equal(cut.changes.length, 1);
+  assert.equal(cut.changes[0].pieces.length, 2);
+});
