@@ -56,6 +56,11 @@ TABLES = [
             name Utf8, board_id Utf8, parts Uint32, bytes Uint64, created Uint64,
             PRIMARY KEY (name)
         )"""),
+    ("web_accounts", """
+        CREATE TABLE web_accounts (
+            login Utf8, data Utf8,
+            PRIMARY KEY (login)
+        )"""),
     ("templates", """
         CREATE TABLE templates (
             id Utf8, rev Utf8, body Utf8, deleted Bool, device Utf8, author Utf8, updated Uint64,
@@ -150,6 +155,14 @@ Q_IMAGES_TOTAL = 'SELECT SUM(bytes) AS total FROM images WHERE blob IS NULL OR b
 Q_IMAGE_SHA = """
 DECLARE $sha AS Utf8;
 SELECT name, parts, bytes, blob FROM images WHERE sha = $sha LIMIT 1;
+"""
+Q_WEB_ACCOUNT = """
+DECLARE $login AS Utf8;
+SELECT data FROM web_accounts WHERE login = $login;
+"""
+Q_WEB_ACCOUNT_PUT = """
+DECLARE $login AS Utf8; DECLARE $data AS Utf8;
+UPSERT INTO web_accounts (login, data) VALUES ($login, $data);
 """
 Q_TEMPLATES = "SELECT id, rev, body, deleted, author, updated FROM templates;"
 Q_TEMPLATE = """
@@ -397,7 +410,12 @@ class YdbStore:
             out = []
             for c in changes:
                 old = cur.get(c["id"])
-                if old is not None and c["rev"] <= old:
+                if old == c["rev"]:
+                    continue
+                if "base" in c and c["base"] != (old or ""):
+                    tx.rollback()
+                    raise ApiError(409, "edit_conflict", "Предмет уже изменён. Откройте его заново.")
+                if old is not None and c["rev"] < old:
                     continue
                 if old is None:
                     count += 1
@@ -469,6 +487,27 @@ class YdbStore:
                      "by_device": r.by_device or "", "by_author": r.by_author or "",
                      "by_deleted": bool(r.by_deleted)} for r in rs[0].rows]
         return self._run(fn)
+
+    def get_web_account(self, login):
+        rows = self._read(Q_WEB_ACCOUNT, {"$login": login})[0].rows
+        return json.loads(rows[0].data) if rows else None
+
+    def update_web_account(self, login, update):
+        def fn(session):
+            tx = session.transaction(ydb.SerializableReadWrite())
+            params = {"$login": login}
+            rows = tx.execute(session.prepare(Q_WEB_ACCOUNT), params)[0].rows
+            old = json.loads(rows[0].data) if rows else None
+            try:
+                account = update(old)
+            except ApiError:
+                tx.rollback()
+                raise
+            if account is old:
+                tx.commit()
+            else:
+                tx.execute(session.prepare(Q_WEB_ACCOUNT_PUT), {**params, "$data": json.dumps(account)}, commit_tx=True)
+        self._run(fn)
 
     # ------------------------------------------------------------ шаблоны таблиц команды
 

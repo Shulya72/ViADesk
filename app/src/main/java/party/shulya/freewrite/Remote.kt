@@ -299,6 +299,13 @@ object Remote {
         return Joined(o.getString("board"), o.getString("key"), o.optString("title"), o.optString("invite", invite), o.optLong("seq"))
     }
 
+    fun enrollWeb(t: SyncTransport, board: Board, name: String, password: String) {
+        t.call(req("web_enroll", board.id, board.sync.remoteKey).put("name", name).put("password", password))
+    }
+
+    fun webViewCode(t: SyncTransport, board: Board): String =
+        t.call(req("view_link", board.id, board.sync.remoteKey)).getString("code")
+
     /** Отправить правки пачками. Возвращает отметку последней отправленной правки (или null). */
     fun push(t: SyncTransport, boardId: String, key: String, device: String, changes: List<Change>,
              author: String = "", onBatch: (String) -> Unit = {}): String? {

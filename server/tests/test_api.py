@@ -25,8 +25,15 @@ class MemoryStore:
         self.objects = {}  # (board, id) -> row
         self.imgs = {}
         self.views = {}
+        self.web_accounts = {}
         self.hist = []  # строки журнала, как в YDB (history)
         self.tpls = {}  # шаблоны таблиц команды: id -> строка
+
+    def get_web_account(self, login):
+        return self.web_accounts.get(login)
+
+    def update_web_account(self, login, update):
+        self.web_accounts[login] = update(self.web_accounts.get(login))
 
     def _auth(self, board_id, key):
         b = self.boards.get(board_id)
@@ -79,7 +86,12 @@ class MemoryStore:
         seq, count, out = b["seq"], b["n_objects"], []
         for c in changes:
             old = self.objects.get((board_id, c["id"]))
-            if old is not None and c["rev"] <= old["rev"]:
+            old_rev = old["rev"] if old else ""
+            if old_rev == c["rev"]:
+                continue
+            if "base" in c and c["base"] != old_rev:
+                raise ApiError(409, "edit_conflict", "Предмет уже изменён")
+            if old and c["rev"] < old_rev:
                 continue
             if old is None:
                 count += 1
@@ -544,9 +556,50 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(200, res["statusCode"])
         self.assertTrue(res["headers"]["Content-Type"].startswith("text/html"))
         self.assertIn("<title>FreeWrite", res["body"])
-        self.assertIn("view_link", res["body"])
+        self.assertIn("web_view", res["body"])
         res = main.handler({"httpMethod": "GET", "queryStringParameters": None}, Ctx())
         self.assertIn("<!doctype html>", res["body"].lower())
+
+    def test_web_account_checks_membership_and_records_verified_author(self):
+        board = self.create()
+        guest = self.ok("web_view", code=board["invite"])
+        name = "Иван Петров"
+        password = "test-password"
+        credentials = dict(board=BOARD, name=name, password=password)
+        self.assertEqual(403, self.call("web_enroll", key=guest["key"], **credentials)[0])
+        self.assertEqual(403, self.call("web_login", **credentials)[0])
+        self.ok("web_enroll", key=board["key"], **credentials)
+        bad = dict(credentials, password="wrong-password")
+        self.assertEqual(409, self.call("web_enroll", key=board["key"], **bad)[0])
+        self.assertEqual(403, self.call("web_login", **bad)[0])
+        auth = self.ok("web_login", **dict(credentials, name="  иван   петров "))
+        self.assertEqual(name, auth["name"])
+        self.assertNotIn("key", auth)
+        verify = dict(board=BOARD, session=auth["session"], author="Подставное имя")
+        change = {"id": "t1", "k": "text", "rev": rev(1000), "base": "", "d": '{"text":"прежде"}'}
+        self.assertEqual(403, self.call("web_push", **dict(verify, session="bogus"), changes=[change])[0])
+        self.assertEqual(403, self.call("web_push", **dict(verify, board="other-board"), changes=[change])[0])
+        self.ok("web_push", **verify, changes=[change])
+        self.assertEqual(409, self.call("web_push", **verify, changes=[dict(change, rev=rev(2000))])[0])
+        self.ok("web_push", **verify, changes=[dict(change, base=rev(1000), rev=rev(2000), d='{"text":"после"}')])
+        changes = self.ok("pull", board=BOARD, key=guest["key"], since=0)["changes"]
+        self.assertEqual(name, changes[0]["a"])
+        history = self.ok("web_history", **verify)["entries"]
+        self.assertEqual(name, history[0]["by"])
+        self.assertEqual("прежде", json.loads(history[0]["d"])["text"])
+
+    def test_web_view_never_receives_write_key(self):
+        c = self.create()
+        guest = self.ok("web_view", code=c["invite"])
+        self.assertTrue(guest["view"])
+        self.assertNotEqual(c["key"], guest["key"])
+        self.ok("pull", board=BOARD, key=guest["key"], since=0)
+        for op, params in (("push", {"changes": []}), ("history", {})):
+            status, _ = self.call(op, board=BOARD, key=guest["key"], **params)
+            self.assertEqual(403, status, op)
+        code = self.ok("view_link", board=BOARD, key=c["key"])["code"]
+        self.assertEqual(guest, self.ok("web_view", code=code))
+        self.assertEqual(c["key"], self.ok("join", invite=c["invite"])["key"])
 
     def test_view_only_code(self):
         """Код «только смотреть»: читать доску и картинки можно, править и удалять — нельзя."""

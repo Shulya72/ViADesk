@@ -91,8 +91,8 @@ class HomeActivity : Activity() {
         checkUpdates(silent = true)
         // Первый запуск: представиться (для общих досок). Можно «Позже».
         if (!Profile.isSet(this) && !Profile.skipped(this)) splash.after {
-            window.decorView.post { if (!isFinishing) Profile.ask(this, required = false) { refreshProfile() } }
-        }
+            window.decorView.post { if (!isFinishing) Profile.ask(this, required = false) { refreshProfile(); offerWebPassword() } }
+        } else if (Profile.isSet(this)) splash.after { offerWebPassword() }
     }
 
     override fun onResume() {
@@ -858,25 +858,108 @@ class HomeActivity : Activity() {
             .show()
     }
 
-    /**
-     * Сайт для компьютера (FW-003): ссылка на просмотр общей доски — отправить себе и открыть на компьютере.
-     * Руководству — «Ссылка для руководства» на самом сайте (по ней ничего не изменить).
-     */
-    private fun showSite(id: String) {
-        val b = boards.load(id) ?: return
-        val link = Remote.siteLink(BuildConfig.SYNC_URL, b.sync.remoteInvite)
-        if (link == null) {
-            AlertDialog.Builder(this).setMessage("В этой сборке приложения нет адреса сервера.").setPositiveButton("Понятно", null).show()
+    private fun offerWebPassword(force: Boolean = false) {
+        val t = RemoteSync.transport()
+        if (t == null) {
+            if (force) Toast.makeText(this, "В этой сборке нет адреса сервера", Toast.LENGTH_SHORT).show()
             return
         }
+        val name = Profile.name(this)
+        if (name.isBlank() || isFinishing || isDestroyed) return
+        val registered = prefs.getStringSet("web_boards:$name", emptySet()).orEmpty().toSet()
+        Thread {
+            val ids = boards.list().filter { it.shared && (force || it.id !in registered) }.map { it.id }
+            runOnUiThread {
+                if (isFinishing || isDestroyed || Profile.name(this) != name) return@runOnUiThread
+                if (ids.isNotEmpty()) askWebPassword(t, name, ids)
+                else if (force) Toast.makeText(this, "Сначала откройте общую доску в приложении", Toast.LENGTH_SHORT).show()
+            }
+        }.start()
+    }
+
+    private fun askWebPassword(t: SyncTransport, name: String, ids: List<String>) {
+        val input = android.widget.EditText(this).apply {
+            hint = "Не менее 8 символов"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            filters = arrayOf(android.text.InputFilter.LengthFilter(128))
+            setSingleLine(true)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Пароль для веб-доски")
+            .setMessage("На сайте можно редактировать общие доски. Ваш логин — $name. " +
+                "Придумайте пароль или введите уже заданный пароль для этого имени.")
+            .setView(input)
+            .setNegativeButton("Позже", null)
+            .setPositiveButton("Сохранить", null)
+            .show()
+        val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        save.setOnClickListener {
+            val password = input.text.toString()
+            if (password.length < 8) {
+                input.error = "Не менее 8 символов"
+                return@setOnClickListener
+            }
+            save.isEnabled = false
+            input.isEnabled = false
+            Thread {
+                val done = mutableSetOf<String>()
+                val result = runCatching {
+                    for (id in ids) {
+                        val board = boards.load(id) ?: error("Не удалось открыть общую доску")
+                        Remote.enrollWeb(t, board, name, password)
+                        done += id
+                    }
+                }
+                runOnUiThread {
+                    if (done.isNotEmpty()) {
+                        val pref = "web_boards:$name"
+                        val old = prefs.getStringSet(pref, emptySet()).orEmpty()
+                        prefs.edit().putStringSet(pref, old + done).apply()
+                    }
+                    if (!dialog.isShowing || isFinishing || isDestroyed) return@runOnUiThread
+                    input.text.clear()
+                    result.onSuccess {
+                        dialog.dismiss()
+                        Toast.makeText(this, "Пароль для сайта сохранён", Toast.LENGTH_SHORT).show()
+                    }.onFailure {
+                        input.error = it.message ?: "Не удалось сохранить пароль"
+                        input.isEnabled = true
+                        save.isEnabled = true
+                    }
+                }
+            }.start()
+        }
+    }
+
+    private fun showSite(id: String) {
+        val t = RemoteSync.transport()
+        if (t == null) {
+            Toast.makeText(this, "В этой сборке нет адреса сервера", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Thread {
+            val result = runCatching {
+                val board = boards.load(id) ?: error("Не удалось открыть общую доску")
+                val code = Remote.webViewCode(t, board)
+                val link = Remote.siteLink(BuildConfig.SYNC_URL, code) ?: error("Не удалось создать ссылку")
+                board.title to link
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result.onSuccess { (title, link) -> showSiteLink(title, link) }
+                    .onFailure { Toast.makeText(this, it.message ?: "Не удалось открыть сайт", Toast.LENGTH_LONG).show() }
+            }
+        }.start()
+    }
+
+    private fun showSiteLink(title: String, link: String) {
         AlertDialog.Builder(this)
             .setTitle("Открыть на компьютере")
-            .setMessage("Доска «${b.title}» на сайте — смотреть с компьютера (только просмотр, обновляется сама):\n\n$link\n\n" +
-                "Отправьте ссылку себе (например, в Telegram) и откройте на компьютере. Ссылка с кодом доски — только для себя.\n" +
-                "Руководству — кнопка «Ссылка для руководства» на сайте: по ней доску можно только смотреть.")
+            .setMessage("Доска «$title»: $link\n\nПо ссылке доска открывается для просмотра. " +
+                "Для правки войдите на сайте под своим именем и паролем.")
             .setPositiveButton("Отправить себе") { _, _ ->
                 startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"; putExtra(Intent.EXTRA_TEXT, "Доска «${b.title}» — ViaDesk на компьютере: $link")
+                    type = "text/plain"; putExtra(Intent.EXTRA_TEXT, "Доска «$title» — ViaDesk на компьютере: $link")
                 }, "Отправить ссылку"))
             }
             .setNeutralButton("Скопировать") { _, _ ->
@@ -930,6 +1013,7 @@ class HomeActivity : Activity() {
         m.menu.add(0, MENU_FOLDER, 1, "Новая папка заметок")
         m.menu.add(0, MENU_UPDATES, 2, "Проверить обновления")
         m.menu.add(0, MENU_CHECK, 3, if (phone) "Проверка устройства" else "Проверка планшета")
+        m.menu.add(0, MENU_WEB_PASSWORD, 5, "Пароль для веб-доски")
         m.menu.add(0, MENU_PROFILE, 4, Profile.name(this).ifEmpty { "Как вас зовут?" })
         m.menu.add(0, MENU_REPORT, 5, "Отправить отчёт о работе")
         m.menu.add(0, 0, 6, "ViaDesk ${BuildConfig.VERSION_NAME}").isEnabled = false
@@ -943,7 +1027,8 @@ class HomeActivity : Activity() {
             MENU_FOLDER -> { showTab(TAB_NOTES); askFolderName("Новая папка", "") { name -> val f = folders.add(name); pickFolder(f.id) } }
             MENU_UPDATES -> checkUpdates(silent = false)
             MENU_CHECK -> startActivity(Intent(this, DiagnosticsActivity::class.java))
-            MENU_PROFILE -> Profile.ask(this, required = false) { refreshProfile() }
+            MENU_WEB_PASSWORD -> Profile.require(this) { refreshProfile(); offerWebPassword(force = true) }
+            MENU_PROFILE -> Profile.ask(this, required = false) { refreshProfile(); offerWebPassword() }
             MENU_REPORT -> { CrashReport.markSeen(this); CrashReport.share(this, CrashReport.build(this)) }
         }
     }
@@ -1016,6 +1101,7 @@ class HomeActivity : Activity() {
         private const val MENU_UPDATES = 2
         private const val MENU_CHECK = 3
         private const val MENU_PROFILE = 4
+        private const val MENU_WEB_PASSWORD = 140
         private const val MENU_REPORT = 5
         private const val MENU_FOLDER = 6
         const val EXTRA_PLAN_DAY = "plan_day"
