@@ -98,6 +98,7 @@ function tableEditor(base) {
     ["+ строка", () => newTableRow(base)],
     ...(nextRowTitle(tCols(table)) ? [[tLayout(table).nextLabel, () => newTableRow(base, true)]] : []),
     ["Правка нескольких строк", () => bulkRowsEditor(base)],
+    ["Проект", () => projectVolumeEditor(base)],
     ["Столбцы", () => editTableColumns(base)],
     ["Положение и размер", () => positionEditor(base)],
     ["Листы плана", () => sheetEditor(base)],
@@ -149,12 +150,31 @@ function openTableActionAt(x, y) {
       startTableZone(base, row);
       return true;
     }
+    const columnIndex = layout.colX.findIndex((right) => right > u) - 1;
+    const cell = layout.cols[columnIndex];
+    if (row && cell && isVolK(cell.k)) {
+      factVolumeEditor(B.objs.get(row.id), cell);
+      return true;
+    }
+    if (layout.vol && v >= layout.volTop && v < footer) {
+      openProjectAt(base, layout, u, v - layout.volTop);
+      return true;
+    }
+    if (layout.plan && v >= layout.plan.top && v < layout.plan.top + PF.HEAD) {
+      const action = layout.plan.actions.find(({ start, end }) => u >= start - 4 && u <= end + 4);
+      if (action?.id === "color") planColorMenu(base);
+      else if (action?.id === "sheet") planAddSheet(base);
+      else if (action?.id === "elements") elementsMenu(base, curSheet(table));
+      else if (action?.id === "outline") outlineZoneMenu(base, curSheet(table));
+      else sheetEditor(base);
+      return true;
+    }
     if (!layout.rows.length && v >= layout.volTop - TF.R && v < layout.volTop) {
       newTableRow(base);
       return true;
     }
     if (v < footer || v >= footer + TF.F || TF.FONT * scale * cam.z < 4) return false;
-    if (u >= layout.planSplit) sheetEditor(base);
+    if (u >= layout.planSplit) planAddSheet(base);
     else newTableRow(base, Boolean(layout.nextLabel && u >= layout.addSplit));
     return true;
   }
@@ -733,7 +753,7 @@ function sheetEditor(base) {
       const box = sheetBox(table);
       if (box) fitRect(box.x, box.y, box.x + box.width, box.y + box.height);
     };
-    actions.push(["Найти элементы", () => findPlanElements(base, selectedSheet())], ["Обвести захватку", () => {
+    actions.push(["Элементы", () => elementsMenu(base, selectedSheet())], ["Найти элементы", () => findPlanElements(base, selectedSheet())], ["Обвести захватку", () => {
       show();
       closeModal();
       startZone(base, curSheet(table));
@@ -834,12 +854,16 @@ function startTableZone(table, row) {
 }
 
 function zoneOnScreen(zone) {
+  if (zoneCapture?.elements && zoneCapture.changes.has(zone.id)) return null;
   return zoneCapture?.picks?.get(zone.id)?.data || zone;
 }
 
 function cancelZone() {
   if (!zoneCapture) return;
+  zoneCapture.controller?.abort();
+  zoneCapture.worker?.terminate();
   zoneCapture = null;
+  elementControls.hidden = true;
   zoneControls.hidden = true;
   selectTool(editTool);
   redraw(true);
@@ -874,6 +898,23 @@ function addZonePoint(x, y) {
 
 function drawZoneDraft(table, sheet, X, Y, zoom) {
   if (!zoneCapture || zoneCapture.table.id !== table.id || zoneCapture.sheet.id !== sheet.id) return;
+  if (zoneCapture.elements) {
+    ctx.fillStyle = "rgba(150,152,162,.25)";
+    ctx.strokeStyle = "#087f73";
+    ctx.lineWidth = 2 / zoom;
+    for (const piece of zoneCapture.pieces) {
+      ctx.beginPath();
+      for (const ring of [piece.pts, ...(piece.h || [])]) {
+        for (let i = 0; i < ring.length; i += 2) {
+          if (i) ctx.lineTo(X(ring[i]), Y(ring[i + 1]));
+          else ctx.moveTo(X(ring[i]), Y(ring[i + 1]));
+        }
+        ctx.closePath();
+      }
+      ctx.fill("evenodd");
+      ctx.stroke();
+    }
+  }
   const points = zoneCapture.points;
   ctx.strokeStyle = C.accent;
   ctx.fillStyle = C.accent;
@@ -893,6 +934,7 @@ function drawZoneDraft(table, sheet, X, Y, zoom) {
 
 async function finishZone() {
   if (!zoneCapture || savingEdit) return;
+  if (zoneCapture.elements) { await finishElements(zoneCapture); return; }
   const { table, sheet, base, points, address, picks } = zoneCapture;
   if (picks) {
     if (picks.size && !await saveObject(table, "table", { ...fieldData(table.d), zc: "own" }, [], [...picks.values()])) return;
@@ -1163,4 +1205,431 @@ function assignedZoneColor(table, zone, u, z) {
     if (!used.has(color)) return color;
   }
   return inkColor();
+}
+
+function editorList(title, options, choose) {
+  const html = '<div class="board-editor-list">' + options.map((label, i) =>
+    `<button type="button" data-editor-choice="${i}">${esc(label)}</button>`).join("") + "</div>";
+  openModal(title, html, [["Отмена", closeModal]]);
+  for (const button of $("mBody").querySelectorAll("[data-editor-choice]")) {
+    button.onclick = () => choose(Number(button.dataset.editorChoice));
+  }
+}
+
+function openProjectAt(base, layout, x, y) {
+  if (layout.vparts.length && y >= 60) {
+    const works = [...new Map(layout.vol.map((value) => [normW(value.work), value.work])).values()];
+    const partWidth = (layout.w - 150 - 210) / layout.vparts.length;
+    const part = x >= 150 ? layout.vparts[Math.floor((x - 150) / partWidth)]?.[0] : undefined;
+    projectVolumeEditor(base, works[Math.floor((y - 60) / 80)], part);
+  } else {
+    projectVolumeEditor(base, !layout.vparts.length && y >= 34 ? layout.vol[Math.floor((y - 34) / 48)]?.work : undefined);
+  }
+}
+
+function parseVolume(value) {
+  const match = String(value).trim().replace(/(?<=\d)[\s\u00a0\u202f](?=\d{3}(\D|$))/g, "").match(/\d+(?:[.,]\d+)?/);
+  if (!match) return "";
+  const number = Number(match[0].replace(",", "."));
+  return Number.isFinite(number) ? number.toFixed(3).replace(/\.?0+$/, "") || "0" : "";
+}
+
+function volumeInput(value) {
+  return `<input name="volume" aria-label="Объём" inputmode="decimal" placeholder="0,000" maxlength="40" value="${esc(String(value || "").replace(".", ","))}">`;
+}
+
+function volumeDialogStyle() {
+  $("modal").classList.add("row-editor");
+  disposeModal = () => $("modal").classList.remove("row-editor");
+  $("boardEditorForm").elements.volume.focus();
+}
+
+function projectVolumeEditor(base, work, part) {
+  const table = base.d, rows = tRows(table);
+  if (work === undefined) {
+    const suggestions = [...new Map([
+      ...volumes(table, rows).map((value) => value.work), ...rows.map((row) => row.w).filter(Boolean),
+      ...(tKind(table)?.works || []), ...standardTableWorks
+    ].map((value) => [normW(value), value])).values()];
+    editorList("Проект — какой вид работ? · " + fullTitle(table), suggestions,
+      (index) => projectVolumeEditor(base, suggestions[index]));
+    return;
+  }
+  const parts = tParts(table);
+  if (parts.length && !parts.some(([key]) => key === part)) {
+    editorList("Проект · " + work + " — какая часть?", parts.map(([, name]) => name),
+      (index) => projectVolumeEditor(base, work, parts[index][0]));
+    return;
+  }
+  const key = part || "";
+  const workKey = normW(work === "Без вида работ" ? "" : work);
+  const old = planOf(table, workKey, key);
+  let unit = old?.u || unitFor(table, workKey);
+  const units = ["м³", "м²", "т", "шт", "м", "п.м."];
+  const partName = parts.find(([id]) => id === key)?.[1];
+  const label = partName ? work + " · " + partName : work;
+  const update = async (given) => {
+    const plan = (table.plan || []).filter((entry) => normW(entry.w) !== workKey || (entry.p || "") !== key);
+    if (given !== null) plan.push({ w: old?.w ?? (workKey ? work : ""), v: given, u: unit, ...(key ? { p: key } : {}) });
+    if (await saveObject(base, "table", { ...fieldData(table), plan })) closeModal();
+  };
+  editorForm("Объём по проекту · " + label + " · " + fullTitle(table),
+    volumeInput(old?.v) + '<fieldset><legend>Единица</legend><div class="row-chips">' + units.map((item, index) =>
+      `<button type="button" data-unit="${index}" aria-pressed="${item === unit}">${item}</button>`).join("") + "</div></fieldset>" +
+    '<p class="small">Факт — сумма столбца «' + esc(partName ? "Объём · " + partName : "Объём по схеме") +
+    "» строк «" + esc(work) + "». Разница и процент — внизу таблицы.</p>",
+  async (values) => {
+    const amount = parseVolume(values.get("volume"));
+    if (!amount) throw new Error("Проект — числом, например 310");
+    await update(amount);
+  }, "Готово");
+  volumeDialogStyle();
+  const buttons = [...$("boardEditorForm").querySelectorAll("[data-unit]")];
+  for (const [index, button] of buttons.entries()) button.onclick = () => {
+    unit = units[index];
+    for (const [i, other] of buttons.entries()) other.setAttribute("aria-pressed", String(i === index));
+  };
+  if (old) editorActionButtons([["Убрать проект", () => update(null)]]);
+}
+
+function factVolumeEditor(base, column) {
+  const record = base.d, table = B.objs.get(record.t)?.d;
+  const part = partOf(column.k);
+  const old = recVal(record, column.k);
+  const unit = table ? unitFor(table, record.w || "") : "";
+  const save = async (amount) => {
+    if (amount === old) { closeModal(); return; }
+    const data = fieldData(record);
+    if (part) {
+      data.vp = { ...data.vp };
+      if (amount) data.vp[part] = amount;
+      else delete data.vp[part];
+    } else data.v = amount;
+    if (await saveObject(base, "rec", data, [{ k: column.k, f: old, t: amount }])) closeModal();
+  };
+  const address = [record.u, record.z, record.c, record.w].filter(Boolean).join(" · ");
+  editorForm((part ? "Объём · " : "") + colTitle(column) + (address ? " · " + address : ""),
+    '<div class="row">' + volumeInput(old) + "<span>" + esc(unit) + '</span></div><p class="small">Объём из исполнительной схемы. Итог и разница с проектом — внизу таблицы.</p>',
+  async (values) => {
+    const raw = String(values.get("volume") || "").trim(), amount = parseVolume(raw);
+    if (raw && !amount) throw new Error("Объём — числом, например 42,3");
+    await save(amount);
+  }, "Готово");
+  volumeDialogStyle();
+  editorActionButtons([["Без объёма", () => save("")]]);
+}
+
+const elementGaps = [0, 3, 6, 10, 15, 22];
+
+function planColorMenu(table) {
+  editorList("Цвет захваток на плане", ["По ИГС — видно, что сдано, что висит", "Свой цвет у каждой захватки"], async (index) => {
+    if (await saveObject(table, "table", { ...fieldData(table.d), zc: index === 1 ? "own" : "" })) closeModal();
+  });
+}
+
+function planAddSheet(table) {
+  editorList("План под таблицей", ["Изображение", "PDF"], (index) => index === 0 ? planImageEditor(table) : pdfEditor(table));
+}
+
+function outlineZoneMenu(table, sheet) {
+  const rows = [...new Map(tRows(table.d).filter((row) => row.u || row.z).map((row) => [
+    zkey(row.u, row.z), { u: row.u || "", z: row.z || "" }
+  ])).values()];
+  if (!rows.length) { editMessage("В таблице пока нет захваток — сначала «+ строка»."); return; }
+  const labels = rows.map((row) => zahLabel(row.u, row.z) + (B.zones.some((zone) => zone.t === table.id &&
+    zkey(zone.u, zone.z) === zkey(row.u, row.z)) ? " ✓" : ""));
+  editorList("Обвести захватку · " + fullTitle(table.d), labels, (index) => startElements(table, sheet, "magic", rows[index]));
+}
+
+function elementsMenu(table, sheet) {
+  if (!sheet) { sheetEditor(table); return; }
+  const existing = B.zones.filter((zone) => zone.e === 1 && zone.t === table.id && zone.s === sheet.id);
+  const actions = [
+    ["Найти элементы на листе…", () => findPlanElements(table, sheet)],
+    ["Ножницы / шов — разрезать элемент", () => startElements(table, sheet, "split")],
+    ["Добавить элемент вручную", () => startElements(table, sheet, "magic")],
+    ["Убрать элементы касанием", () => startElements(table, sheet, "erase")]
+  ];
+  if (existing.length) actions.push(["Убрать всю разметку листа (" + existing.length + ")", () => {
+    const data = { ...fieldData(table.d), sheets: sheetsOf(table.d).map((entry) =>
+      entry.id === sheet.id ? { ...entry, seams: [] } : entry) };
+    confirmPlanRemoval("Убрать всю разметку листа и швы?", table, data, existing);
+  }]);
+  actions.push(["Убрать этот лист из таблицы…", () => {
+    const data = { ...fieldData(table.d), sheets: sheetsOf(table.d).filter((entry) => entry.id !== sheet.id) };
+    const zones = B.zones.filter((zone) => zone.t === table.id && zone.s === sheet.id);
+    confirmPlanRemoval("Убрать лист из таблицы?", table, data, zones);
+  }]);
+  editorList("Элементы · " + sheetName(table.d, sheetsOf(table.d).indexOf(sheet)),
+    actions.map(([label]) => label), (index) => actions[index][1]());
+}
+
+function confirmPlanRemoval(title, table, data, zones) {
+  openModal(title, editorFeedback, [["Отмена", closeModal], ["Убрать", async () => {
+    if (await saveObject(table, "table", data, [], zones.map((zone) => changeFor("zone", B.objs.get(zone.id), null)))) closeModal();
+  }, true]]);
+}
+
+const elementControls = document.createElement("span");
+elementControls.className = "board-editor-actions";
+elementControls.hidden = true;
+$("tools").insertBefore(elementControls, zoneControls);
+
+function startElements(table, sheet, tool, address = null) {
+  cancelZone();
+  closeModal();
+  showPlanSheet(table.d, sheet);
+  startZone(table, sheet);
+  const color = address ? assignedZoneColor(table.d, {}, address.u, address.z) : FREE;
+  Object.assign(zoneCapture, { elements: true, tool, address, color, gap: 3, pieces: [], changes: new Map(), seams: [],
+    undo: [], trail: [], controller: new AbortController(), worker: null, busy: false });
+  zoneDone.textContent = "Готово";
+  showElementTools();
+  hintElementTool(tool);
+}
+
+function hintElementTool(tool) {
+  const hints = { magic: "Коснитесь внутри элемента; при разрыве увеличьте зазор.",
+    rect: "Протяните от угла до угла.", circle: "Протяните по диагонали области.",
+    points: "Отметьте вершины, затем коснитесь первой точки или нажмите «Готово».",
+    erase: "Касайтесь элементов, которые нужно убрать.", split: "Проведите линию поперёк элемента по месту шва.",
+    brush: "Проведите кистью по стенам.", cut: "Проведите по части контура, которую нужно убрать." };
+  const address = zoneCapture?.address;
+  editMessage((address ? "Захватка " + zahLabel(address.u, address.z) + " · " : "") + hints[tool]);
+}
+
+function showElementTools() {
+  const state = zoneCapture;
+  elementControls.hidden = !state?.elements;
+  if (!state?.elements) return;
+  const tools = [["split", "Ножницы / шов"], ["erase", "Убрать"], ["magic", "Волшебная"], ["rect", "▭"],
+    ["circle", "◯"], ["points", "По точкам"], ["brush", "Кисть по стенам"], ["cut", "Стереть лишнее"]];
+  elementControls.replaceChildren();
+  for (const [id, label] of tools) {
+    if (state.address && (id === "split" || id === "erase")) continue;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.setAttribute("aria-pressed", String(state.tool === id));
+    button.onclick = () => {
+      if (state.busy) return;
+      if (state.tool === "points") closeElementPoints(state);
+      state.tool = id;
+      showElementTools();
+      hintElementTool(id);
+      redraw(true);
+    };
+    elementControls.appendChild(button);
+  }
+  const action = (label, run) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.onclick = () => { if (!state.busy) run(); };
+    elementControls.appendChild(button);
+  };
+  if (state.tool === "magic") {
+    action("Зазор −", () => { state.gap = Math.max(0, state.gap - 1); showElementTools(); });
+    action("+ (" + state.gap + ")", () => { state.gap = Math.min(elementGaps.length - 1, state.gap + 1); showElementTools(); });
+  }
+  if (!state.address) action("Найти…", () => {
+    if (state.points.length || state.pieces.length || state.changes.size) { editMessage("Сначала нажмите «Готово» или «Отмена» для текущей разметки."); return; }
+    cancelZone();
+    findPlanElements(state.table, state.sheet);
+  });
+  action("Отменить", () => {
+    if (state.points.length) state.points = state.points.slice(0, -2);
+    else {
+      const previous = state.undo.pop();
+      if (!previous) return;
+      Object.assign(state, previous);
+    }
+    redraw(true);
+  });
+}
+
+function keepElementUndo(state) {
+  state.undo.push({ pieces: state.pieces.slice(), changes: new Map(state.changes), seams: state.seams.slice() });
+}
+
+function elementPiece(state, pts, source = null, holes = []) {
+  const address = state.address || { u: "", z: "" };
+  const e = !state.address || B.zones.some((zone) => zone.t === state.table.id && zone.e === 1) ? 1 : 0;
+  const zone = { t: state.table.id, s: state.sheet.id, ...address, color: state.color,
+    ...(source ? fieldData(source) : {}), e, pts, h: holes };
+  delete zone.id;
+  return zone;
+}
+
+function closeElementPoints(state) {
+  if (state.points.length >= 6 && ringArea(state.points, 1) > 1e-8) {
+    keepElementUndo(state);
+    state.pieces.push(elementPiece(state, state.points.slice()));
+  }
+  state.points = [];
+}
+
+function elementCoordinates(state, x, y, clamp = false) {
+  const box = sheetBox(state.table.d);
+  if (!box) return null;
+  const u = (x - box.x) / box.width, v = (y - box.y) / box.height;
+  if (!clamp && (u < 0 || u > 1 || v < 0 || v > 1)) return null;
+  const [l, t, r, b] = sheetCrop(state.sheet);
+  return [l + Math.max(0, Math.min(1, u)) * (r - l), t + Math.max(0, Math.min(1, v)) * (b - t)];
+}
+
+function trackElementPoint(x, y) {
+  const state = zoneCapture;
+  if (!state?.elements || !["brush", "cut"].includes(state.tool)) return;
+  const last = state.trail.at(-1);
+  if (state.trail.length < 600 && (!last || Math.hypot(x - last[0], y - last[1]) * cam.z >= 3)) state.trail.push([x, y]);
+}
+
+function currentElements(state) {
+  const originals = B.zones.filter((zone) => zone.t === state.table.id && zone.s === state.sheet.id &&
+    !state.changes.has(zone.id));
+  return [...originals, ...state.pieces].filter((zone) => !state.address ||
+    zkey(zone.u, zone.z) === zkey(state.address.u, state.address.z));
+}
+
+async function elementRaster(state) {
+  if (state.raster) return state.raster;
+  const saved = IMG.get(state.sheet.f)?.blob || await DB.get("images", state.sheet.f);
+  const data = saved || new Blob([await readPlanPdf(state.sheet.f, state.controller.signal)]);
+  if (state.controller.signal.aborted) throw new Error("Разметка отменена");
+  const bitmap = await createImageBitmap(data);
+  const [l, t, r, b] = sheetCrop(state.sheet);
+  const sw = bitmap.width * (r - l), sh = bitmap.height * (b - t), scale = Math.min(1, 2048 / Math.max(sw, sh));
+  const canvas = document.createElement("canvas");
+  const w = canvas.width = Math.max(1, Math.round(sw * scale)), h = canvas.height = Math.max(1, Math.round(sh * scale));
+  const ctx2 = canvas.getContext("2d", { willReadFrequently: true });
+  try {
+    ctx2.fillStyle = "white";
+    ctx2.fillRect(0, 0, w, h);
+    ctx2.drawImage(bitmap, l * bitmap.width, t * bitmap.height, sw, sh, 0, 0, w, h);
+    const pixels = ctx2.getImageData(0, 0, w, h).data;
+    const gray = new Uint8Array(w * h);
+    for (let i = 0; i < gray.length; i++) gray[i] = (pixels[4 * i] * 299 + pixels[4 * i + 1] * 587 + pixels[4 * i + 2] * 114) / 1000;
+    const bytes = gray.buffer;
+    await planWorkerRequest(state.worker, { op: "raster", width: w, height: h, bytes }, [bytes], state.controller.signal);
+    const toRaster = ([x, y]) => [(x - l) * w / (r - l), (y - t) * h / (b - t)];
+    const fromRaster = (coords) => coords.map((pixel, index) => index % 2 ? t + pixel * (b - t) / h : l + pixel * (r - l) / w);
+    return state.raster = { w, h, toRaster, fromRaster };
+  } finally {
+    bitmap.close();
+    canvas.width = canvas.height = 0;
+  }
+}
+
+async function finishElementGesture(x0, y0, x1, y1) {
+  const state = zoneCapture;
+  if (!state?.elements || state.busy || savingEdit) return;
+  const start = elementCoordinates(state, x0, y0), end = elementCoordinates(state, x1, y1, true);
+  if (!start || !end) return;
+  const size = Math.hypot(x1 - x0, y1 - y0) * cam.z;
+  const tool = state.tool;
+  if (tool === "points") {
+    const box = sheetBox(state.table.d), [l, t, r, b] = sheetCrop(state.sheet);
+    const distance = Math.hypot((end[0] - state.points[0]) * box.width / (r - l), (end[1] - state.points[1]) * box.height / (b - t)) * cam.z;
+    if (state.points.length >= 6 && distance < 24) closeElementPoints(state);
+    else if (state.points.length < 800) state.points.push(...end);
+  } else if (tool === "rect" || tool === "circle") {
+    if (Math.abs(x1 - x0) * cam.z < 12 || Math.abs(y1 - y0) * cam.z < 12) { hintElementTool(tool); return; }
+    const [ax, ay] = start, [bx, by] = end;
+    const points = tool === "rect" ? [ax, ay, bx, ay, bx, by, ax, by] :
+      Array.from({ length: 48 }, (_, i) => {
+        const angle = i * Math.PI / 24;
+        return [(ax + bx + (bx - ax) * Math.cos(angle)) / 2, (ay + by + (by - ay) * Math.sin(angle)) / 2];
+      }).flat();
+    keepElementUndo(state);
+    state.pieces.push(elementPiece(state, points));
+  } else if (tool === "erase") {
+    const hit = currentElements(state).findLast((zone) => zone.e === 1 && insidePlanZone(zone, ...end));
+    if (!hit) { editMessage("Здесь нет элемента."); return; }
+    keepElementUndo(state);
+    if (hit.id) state.changes.set(hit.id, changeFor("zone", B.objs.get(hit.id), null));
+    else state.pieces = state.pieces.filter((piece) => piece !== hit);
+  } else {
+    if ((tool === "split" && size < 4) || (tool === "magic" && size > 5)) { hintElementTool(tool); return; }
+    state.busy = true;
+    try {
+      state.worker ||= new Worker(pdfAsset("plan-worker-bootstrap.js"));
+      if (tool === "magic" || tool === "brush") {
+        editMessage("Ищу контур…");
+        const raster = await elementRaster(state);
+        const result = tool === "magic" ?
+          await planWorkerRequest(state.worker, { op: "magic", x: Math.floor(raster.toRaster(start)[0]),
+            y: Math.floor(raster.toRaster(start)[1]), gap: elementGaps[state.gap] }, [], state.controller.signal) :
+          await planWorkerRequest(state.worker, { op: "brush", path: [...state.trail, [x1, y1]]
+            .flatMap(([x, y]) => raster.toRaster(elementCoordinates(state, x, y, true))),
+            radius: 14 / cam.z / sheetBox(state.table.d).width * raster.w }, [], state.controller.signal);
+        const contours = tool === "magic" ? (result.points.length >= 6 ? [result.points] : []) : result.pieces;
+        if (!contours.length || result.leaked) {
+          editMessage(result.leaked ? "Заливка дошла до края плана. Увеличьте зазор или обведите границу." :
+            "Контур не найден. Коснитесь ближе к середине или обведите вручную.");
+          return;
+        }
+        keepElementUndo(state);
+        for (const contour of contours) state.pieces.push(elementPiece(state, raster.fromRaster(contour)));
+      } else {
+        await cutPlanElements(state, start, end, x1, y1);
+      }
+    } catch (error) {
+      if (!state.controller.signal.aborted) editMessage(error.message);
+    } finally {
+      state.busy = false;
+    }
+  }
+  redraw(true);
+}
+
+async function cutPlanElements(state, start, end, x, y) {
+  const aspect = state.sheet.ph / state.sheet.pw || 0.7;
+  const scissors = state.tool === "split";
+  const line = [...start, ...end];
+  if (scissors) {
+    const angle = Math.atan2(Math.abs(line[3] - line[1]) * aspect, Math.abs(line[2] - line[0]));
+    if (angle < 7 * Math.PI / 180) line[1] = line[3] = (line[1] + line[3]) / 2;
+    if (angle > 83 * Math.PI / 180) line[0] = line[2] = (line[0] + line[2]) / 2;
+  }
+  const path = scissors ? line : [...state.trail, [x, y]].flatMap(([px, py]) => elementCoordinates(state, px, py, true));
+  const elements = currentElements(state);
+  const radius = 14 / cam.z / sheetBox(state.table.d).width * (sheetCrop(state.sheet)[2] - sheetCrop(state.sheet)[0]);
+  const pad = scissors ? 0 : radius / Math.min(1, aspect);
+  let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+  for (let i = 0; i < path.length; i += 2) {
+    l = Math.min(l, path[i]); r = Math.max(r, path[i]); t = Math.min(t, path[i + 1]); b = Math.max(b, path[i + 1]);
+  }
+  const candidates = elements.map((element, id) => {
+    let el = Infinity, et = Infinity, er = -Infinity, eb = -Infinity;
+    for (let i = 0; i < element.pts.length; i += 2) {
+      el = Math.min(el, element.pts[i]); er = Math.max(er, element.pts[i]);
+      et = Math.min(et, element.pts[i + 1]); eb = Math.max(eb, element.pts[i + 1]);
+    }
+    return el <= r + pad && er >= l - pad && et <= b + pad && eb >= t - pad ?
+      { id, outer: element.pts, holes: element.h || [] } : null;
+  }).filter(Boolean);
+  const result = await planWorkerRequest(state.worker, {
+    op: scissors ? "split" : "erase", aspect, path, radius, elements: candidates
+  }, [], state.controller.signal);
+  if (!result.changes.length) { editMessage(scissors ? "Линия должна пересечь элемент насквозь." : "Под кистью нет элемента."); return; }
+  keepElementUndo(state);
+  for (const { id, pieces } of result.changes) {
+    const old = elements[id];
+    if (old.id) state.changes.set(old.id, changeFor("zone", B.objs.get(old.id), null));
+    else state.pieces = state.pieces.filter((piece) => piece !== old);
+    for (const piece of pieces) state.pieces.push(elementPiece(state, piece.outer, old, piece.holes));
+  }
+  if (scissors) state.seams.push(line);
+}
+
+async function finishElements(state) {
+  if (state.busy) return;
+  closeElementPoints(state);
+  if (!state.pieces.length && !state.changes.size) { cancelZone(); return; }
+  const data = { ...fieldData(state.table.d), sheets: sheetsOf(state.table.d).map((sheet) =>
+    sheet.id === state.sheet.id ? { ...sheet, seams: [...(sheet.seams || []), ...state.seams] } : sheet) };
+  const changes = [...state.changes.values(), ...state.pieces.map((zone) => changeFor("zone", null, zone))];
+  if (changes.length >= 1000) { editMessage("Сохраните разметку частями — за один раз можно сохранить до 999 элементов."); return; }
+  if (await saveObject(state.table, "table", data, [], changes)) cancelZone();
 }
