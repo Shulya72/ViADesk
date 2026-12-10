@@ -147,6 +147,7 @@ class BoardActivity : Activity(), BoardView.Host {
         if (id != null && asyncOpen && size > ASYNC_OPEN_BYTES) {
             setContentView(openingView(store.titleOf(id)))
             Thread({
+                openGate?.await(30, java.util.concurrent.TimeUnit.SECONDS)
                 val b = try { store.load(id) } catch (t: Throwable) { Trail.add("Доска не прочиталась: $t"); null }
                 handler.post {
                     if (isFinishing || isDestroyed) return@post
@@ -2739,5 +2740,11 @@ class BoardActivity : Activity(), BoardView.Host {
 
         /** Открывать большие доски в фоне. В проверках (Robolectric) — сразу, если проверка не попросила иначе. */
         internal var asyncOpen: Boolean = android.os.Build.FINGERPRINT != "robolectric"
+
+        /**
+         * Только для проверок: фоновое чтение доски ждёт, пока проверка не откроет «ворота» — иначе на быстром сервере сборки
+         * доска иногда успевала прочитаться раньше, чем проверка посмотрит на экран «Открываю доску…». На планшете — null.
+         */
+        @Volatile internal var openGate: java.util.concurrent.CountDownLatch? = null
     }
 }
